@@ -700,6 +700,11 @@ public static class Commands
             {
                 segments.Add($"⚠ rtfc: {string.Join(", ", failing)} failing");
             }
+
+            if (projects[here].HeldBack is { Length: > 0 } heldBack)
+            {
+                segments.Add($"⚠ rtfc: {string.Join(", ", heldBack)} held back");
+            }
         }
 
         if (status.Global.Pending > 0)

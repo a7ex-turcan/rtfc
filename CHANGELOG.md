@@ -20,7 +20,26 @@ below as its notes. GitHub Releases only: rtfc is not on NuGet, by decision.
 
 ## [Unreleased]
 
-Nothing yet. Next is Phase 5, one person on several devices.
+### Changed
+
+- A subscription in session mode counts its hourly limit in items, not pushes: it sends up
+  to twenty different items into your session an hour. More messages in a chat it already
+  sent that hour don't count again, so a busy chat no longer uses up the limit. A backstop
+  of 120 pushes an hour stops one item that never stops changing.
+
+### Fixed
+
+- Items over that limit used to wait in the inbox, with only a note, until something new
+  happened to them. Now they go into the session by themselves once the hour has room, and
+  the status line shows `⚠ rtfc: <account> held back` meanwhile.
+- A chat that kept going while your session was busy queued one push per message, each
+  repeating the ones before. Now it goes in once, with everything said meanwhile. When an
+  item goes in again, Claude is told which events are new. A waiting push the session has
+  already seen all of is dropped, and so are the old copies a new message used to bring
+  back after you dismissed the item.
+- A new message on an item that already went into a session, which then waited for a
+  session that closed or for a daemon restart, stayed in the inbox until the next one came.
+  Now the next session that opens in the project is offered it, marked as new.
 
 ## [0.16.1] - 2026-11-27
 

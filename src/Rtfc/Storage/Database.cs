@@ -466,6 +466,14 @@ public sealed class Database : IDisposable
         $"SELECT {MessageColumns} FROM inbox WHERE kind IN ('person', 'source') AND state = 'parked' AND auto_attempts = 0 AND received_at >= $since ORDER BY received_at",
         ReadMessage, ("$since", Timestamps.Format(since)));
 
+    /// <summary>
+    /// Parked source items that were shown somewhere and changed since <paramref name="since"/>, oldest first: the ones among them
+    /// with events newer than the one they were shown with are offered to a session that opens too (spec §10.4).
+    /// </summary>
+    public IReadOnlyList<InboxMessage> ListShownSourceItems(DateTimeOffset since) => Query(
+        $"SELECT {MessageColumns} FROM inbox WHERE kind = 'source' AND state = 'parked' AND seen_event IS NOT NULL AND updated_at >= $since ORDER BY received_at",
+        ReadMessage, ("$since", Timestamps.Format(since)));
+
     /// <summary>Gives back the attempt a held push counted, when its session closed before it went in.</summary>
     public void UncountAttempt(string id) =>
         Execute($"UPDATE inbox SET auto_attempts = MAX(auto_attempts - 1, 0) WHERE id = $id AND {MessageKinds}", ("$id", id));

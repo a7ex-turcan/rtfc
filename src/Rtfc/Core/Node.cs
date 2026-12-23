@@ -1037,6 +1037,7 @@ public sealed partial class Node : IAsyncDisposable
         var pending = _db.ListSubscriptions().Where(s => s.Status == SubscriptionStatus.PendingApproval).GroupBy(s => s.ProjectId).ToDictionary(g => g.Key, g => g.Count());
         var notShowing = ProjectsNotShowingPushes();
         var failingSources = FailingSources();
+        var heldBackSources = HeldBackSources();
         var perProject = new Dictionary<string, ProjectStatus>();
         foreach (var project in projects.Values)
         {
@@ -1048,11 +1049,12 @@ public sealed partial class Node : IAsyncDisposable
             var waiting = pending.GetValueOrDefault(project.Id);
             var deaf = notShowing.Contains(project.Id);
             var failing = failingSources.GetValueOrDefault(project.Id);
-            if (messages.Count > 0 || tickets > 0 || reviews > 0 || pages > 0 || feeds > 0 || waiting > 0 || deaf || failing is not null)
+            var heldBack = heldBackSources.GetValueOrDefault(project.Id);
+            if (messages.Count > 0 || tickets > 0 || reviews > 0 || pages > 0 || feeds > 0 || waiting > 0 || deaf || failing is not null || heldBack is not null)
             {
                 perProject[project.RootPath] = new ProjectStatus(
                     project.Name, messages.Count, [.. messages.Select(m => FromLabel(m, handles)).Distinct()], reviews, tickets, waiting, pages, deaf ? true : null, feeds,
-                    failing);
+                    failing, heldBack);
             }
         }
 

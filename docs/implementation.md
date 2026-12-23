@@ -34,7 +34,7 @@ Companions: [`../AGENTS.md`](../AGENTS.md) holds the rules for working in this r
 | §7.3, §10.4 offered when a session opens | `Node.OfferWaiting` (from `RegisterProject(directory, session)`), `Database.ListNeverPushed` and `UncountAttempt`, `SessionPushSettings.OpenGrace` |
 | §7.3, §10.4 only into an idle session | `Core/SessionActivity.cs` (the busy marks); the hook's `UserPromptSubmit`, `Stop`, `StopFailure`, `SessionStart`, `SessionEnd` and `Notification` cases; `Node.SessionPushes.cs` (`PushOrHold`, `FlushHeldPushes`, the loop, `DropHeldPushes`) |
 | §7.3, §10.4 a push waits to be seen | `Node.PushShown`, `CheckPushesShown` and `SessionRestarted` in `Node.SessionPushes.cs`; the hook's `NoteShownAsync`; `ProjectStatus.PushesNotShown` |
-| §10.4 session mode for items | `Node.PushSourceItem`, `SourceSessionPrompt`; the open-session registry filled by `Node.RegisterProject(directory, session)` from `POST /v1/projects` and emptied when the lease ends; `SessionEvent.Kind` → the `rtfc_kind` meta of the channel event; the hook's source gate in `Commands.HookAsync` (`Asked`; "Later", "Nothing to do", and "Dismiss"/"Keep" after an accepted action; the `Stop` outcome) → `GateOutcome` → `Node.RecordGateDecision(id, outcome)` |
+| §10.4 session mode for items | `Node.PushSourceItem`, `SourceSessionPrompt`; the hourly cap, which counts items, and the release of what it held back in `Node.SourceCaps.cs` (`OverSourceCap`, `ReleaseHeldBack` at the end of `PollDueAsync`, `HeldBackSources` for `ProjectStatus.HeldBack`); one waiting push per item (`PushOutcome.Merged`, `HeldPush.Refresh`); the open-session registry filled by `Node.RegisterProject(directory, session)` from `POST /v1/projects` and emptied when the lease ends; `SessionEvent.Kind` → the `rtfc_kind` meta of the channel event; the hook's source gate in `Commands.HookAsync` (`Asked`; "Later", "Nothing to do", and "Dismiss"/"Keep" after an accepted action; the `Stop` outcome) → `GateOutcome` → `Node.RecordGateDecision(id, outcome)` |
 | §8 transport and session | `Net/ITransport.cs`, `TcpTransport.cs` (hints raced in `ConnectAsync`), `PeerSession.cs`, `EndpointHint.cs`; hints: `HintHosts` in `Daemon/DaemonHost.cs` (and `DaemonHost.RefreshHints` every 30 s), `Commands.HintsAsync`, `Node.SetHintHosts`, `LearnHints` and `RecordTold`, `Node.Announce.cs`, the `hello`'s `Hints` |
 | §9 the Claude-facing surface | `plugin/` (manifest, `.mcp.json`, the hook, `skills/*/SKILL.md`); `Mcp/Tools.cs` |
 | §9.3 the boundary rule | management only in `Cli/Commands.cs` over IPC routes the MCP server never calls; `ci.yml` checks the tool list and the skills |
@@ -331,6 +331,21 @@ prompt can register. The docs do not say whether `Stop` fires after an interrupt
 notification covers that case, and a mark older than three hours is ignored. The gate is
 unchanged: an item that does arrive is still held behind it.
 
+**The hourly cap counts items, and what it holds back goes on (§10.4).** The cap began as
+20 pushes per subscription per hour, counted per push. A streaming Teams feed in session
+mode used it up before ten in the morning on 2026-12-23. Every new line of a chat pushed the
+whole chat again, so one person writing seven short lines cost seven of the twenty. Items
+over the cap only got a note, and waited until something new happened to them or a session
+opened, so messages the owner was waiting for sat in the inbox with nothing to say so.
+Pushes for one chat also queued up behind a busy session, one per line, each a snapshot
+that repeated the older lines. After a dismissal, a new line revived the item and let the
+old snapshots through as well. Now a session has at most one waiting push per item,
+rebuilt from the item when it goes in. The cap counts different items (20), with a backstop
+of 120 pushes of any kind, so the protection against a storm of new tickets stays and one
+noisy item is still bounded. What the cap holds back is kept in memory and released at the
+end of each source tick, and the status line says so meanwhile. After a daemon restart the
+list is gone, but a session that registers again is offered what never went in.
+
 **How a source item leaves the inbox is the hook's to record (§10.4).** The first live
 session showed three endings, none clean: an item accepted and handled in a later turn was
 never dismissed, one was dismissed before its action ran, and a user who meant "later" had
@@ -450,7 +465,7 @@ block per version.
 | 7 | 0.12.0 | `devices.told_hints`: what each device last heard from us about our hints, so a changed address is announced (spec §8.4) |
 | 8 | 0.15.0 | `accounts.stream`: a feed whose command keeps running and prints a document per change instead of being polled (spec §10.1) |
 | 9 | 0.15.1 | `inbox.seen_event`: the newest event a source item was shown with, so a dismissal never swallows a later one (spec §10.3) |
-| 10 | Unreleased | `source_cursors.failing_since`, `source_cursors.outage_noticed`: when a poll started failing and when the user was told, so a dead source is not mistaken for a quiet one (spec §10.6). A notice about a source fills `inbox.entity_key` with its poll key |
+| 10 | 0.16.0 | `source_cursors.failing_since`, `source_cursors.outage_noticed`: when a poll started failing and when the user was told, so a dead source is not mistaken for a quiet one (spec §10.6). A notice about a source fills `inbox.entity_key` with its poll key |
 
 ## Known gaps
 

@@ -18,14 +18,21 @@ public class SourceSessionTests : IAsyncLifetime
     public async ValueTask InitializeAsync()
     {
         _jira = new FakeSourceAdapter();
-        _alex = await TestNode.StartAsync("alex", "desktop", adapters: [_jira], sources: new SourceSettings(Timeout.InfiniteTimeSpan, TimeSpan.Zero));
-        _project = Directory.CreateDirectory(Path.Combine(_alex.Home.Root, "payments-api")).FullName;
-        Directory.CreateDirectory(Path.Combine(_project, ".git"));
-        Directory.CreateDirectory(Path.Combine(_project, ".claude"));
-        File.WriteAllText(SubscriptionsFile.PathFor(_project), """{"sources":[{"account":"jira-work","jql":"project = PAY","mode":"session"}]}""");
-        AccountStore.SaveToken(_alex.Home, "jira-work", "t0ken");
-        Assert.Equal(ManagementStatus.Ok, _alex.Node.AddAccount("jira-work", "jira", "https://acme.atlassian.net", "me@acme.com", "712020:me").Status);
-        Assert.Equal("1", _alex.Node.ApproveSources(_project).Reason);
+        (_alex, _project) = await StartAsync("alex", clock: null);
+    }
+
+    /// <summary>A node with payments-api subscribed to jira-work in session mode; a test that moves the clock starts its own.</summary>
+    private async Task<(TestNode Node, string Project)> StartAsync(string handle, TimeProvider? clock)
+    {
+        var node = await TestNode.StartAsync(handle, "desktop", adapters: [_jira], sources: new SourceSettings(Timeout.InfiniteTimeSpan, TimeSpan.Zero), clock: clock);
+        var project = Directory.CreateDirectory(Path.Combine(node.Home.Root, "payments-api")).FullName;
+        Directory.CreateDirectory(Path.Combine(project, ".git"));
+        Directory.CreateDirectory(Path.Combine(project, ".claude"));
+        File.WriteAllText(SubscriptionsFile.PathFor(project), """{"sources":[{"account":"jira-work","jql":"project = PAY","mode":"session"}]}""");
+        AccountStore.SaveToken(node.Home, "jira-work", "t0ken");
+        Assert.Equal(ManagementStatus.Ok, node.Node.AddAccount("jira-work", "jira", "https://acme.atlassian.net", "me@acme.com", "712020:me").Status);
+        Assert.Equal("1", node.Node.ApproveSources(project).Reason);
+        return (node, project);
     }
 
     public async ValueTask DisposeAsync() => await _alex.DisposeAsync();
@@ -94,18 +101,73 @@ public class SourceSessionTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task A_storm_of_tickets_is_capped_per_hour_and_the_rest_wait()
+    public async Task A_burst_of_new_tickets_is_capped_per_hour_and_the_rest_go_in_by_themselves_once_the_hour_has_room()
     {
-        OpenSession(Session, _project);
-        _jira.Queue([.. Enumerable.Range(1, Node.SourcePushesPerHour + 3).Select(i =>
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        var (alex, project) = await StartAsync("alex-capped", clock);
+        await using var _ = alex;
+        OpenSession(alex, Session, project);
+        _jira.Queue([.. Enumerable.Range(1, Node.SourceItemsPerHour + 3).Select(i =>
             Event($"e{i}", $"jira:PAY-{i}", SourceEventType.Assigned, "Dan", $"PAY-{i}", "assigned", T0.AddSeconds(i)))]);
 
+        await alex.Node.PollDueAsync(Ct);
+
+        Assert.Equal(Node.SourceItemsPerHour, alex.Sessions.Pushed.Count);
+        var items = alex.Node.ListInbox(InboxState.Parked);
+        Assert.Equal(Node.SourceItemsPerHour + 3, items.Length);
+        var waiting = items.Where(i => i.Note!.Contains($"already sent {Node.SourceItemsPerHour} different items", StringComparison.Ordinal)).ToList();
+        Assert.Equal(3, waiting.Count);
+        Assert.All(waiting, i => Assert.Contains("It goes in by itself once the hour has room", i.Note));
+        Assert.Equal(["jira-work"], StatusFile.Read(alex.Home.StatusPath)!.Projects.Single().Value.HeldBack!);
+        Assert.EndsWith("⚠ rtfc: jira-work held back", Statusline(alex, project), StringComparison.Ordinal);
+
+        // Within the hour, nothing more goes in, however often the loop comes round.
+        await alex.Node.PollDueAsync(Ct);
+        Assert.Equal(Node.SourceItemsPerHour, alex.Sessions.Pushed.Count);
+
+        // Once the hour has room, the ones that waited go in on their own, and the warning goes.
+        clock.Advance(TimeSpan.FromMinutes(61));
+        await alex.Node.PollDueAsync(Ct);
+        Assert.Equal(waiting.Select(i => i.Id).Order(), alex.Sessions.Pushed.Skip(Node.SourceItemsPerHour).Select(p => p.Event.Id).Order());
+        Assert.All(alex.Node.ListInbox(InboxState.Parked), i => Assert.Contains("Sent into your Claude Code session", i.Note));
+        Assert.Null(StatusFile.Read(alex.Home.StatusPath)!.Projects.Single().Value.HeldBack);
+        Assert.DoesNotContain("held back", Statusline(alex, project), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_chat_that_keeps_going_costs_one_item_of_the_cap_however_many_lines_it_gets()
+    {
+        OpenSession(Session, _project);
+        for (var i = 1; i <= Node.SourceItemsPerHour + 5; i++)
+        {
+            _jira.Queue(Event($"line{i}", "jira:PAY-1", SourceEventType.ReplyToMe, "Dan", "PAY-1", $"line {i}", T0.AddSeconds(i)));
+            await _alex.Node.PollDueAsync(Ct);
+        }
+
+        Assert.Equal(Node.SourceItemsPerHour + 5, _alex.Sessions.Pushed.Count);
+        Assert.Contains("Events, oldest first; the last 1 came in since it was last shown:", _alex.Sessions.Pushed[^1].Event.Content);
+        Assert.Contains("Events, oldest first:\n", _alex.Sessions.Pushed[0].Event.Content);
+
+        // It is still one of the hour's items: the others get one fewer.
+        _jira.Queue([.. Enumerable.Range(2, Node.SourceItemsPerHour).Select(i =>
+            Event($"e{i}", $"jira:PAY-{i}", SourceEventType.Assigned, "Dan", $"PAY-{i}", "assigned", T0.AddMinutes(i)))]);
         await _alex.Node.PollDueAsync(Ct);
+        Assert.Equal((2 * Node.SourceItemsPerHour) + 4, _alex.Sessions.Pushed.Count);
+        Assert.Single(_alex.Node.ListInbox(InboxState.Parked), i => i.Note!.Contains("different items", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task One_item_that_never_stops_changing_meets_the_backstop()
+    {
+        OpenSession(Session, _project);
+        for (var i = 1; i <= Node.SourcePushesPerHour + 1; i++)
+        {
+            _jira.Queue(Event($"line{i}", "jira:PAY-1", SourceEventType.ReplyToMe, "Bot", "PAY-1", $"line {i}", T0.AddSeconds(i)));
+            await _alex.Node.PollDueAsync(Ct);
+        }
 
         Assert.Equal(Node.SourcePushesPerHour, _alex.Sessions.Pushed.Count);
-        var items = _alex.Node.ListInbox(InboxState.Parked);
-        Assert.Equal(Node.SourcePushesPerHour + 3, items.Length);
-        Assert.Equal(3, items.Count(i => i.Note!.Contains($"already sent {Node.SourcePushesPerHour} items", StringComparison.Ordinal)));
+        Assert.Contains($"already pushed {Node.SourcePushesPerHour} times into your session this hour", Assert.Single(_alex.Node.ListInbox(InboxState.Parked)).Note);
     }
 
     [Fact]
@@ -186,10 +248,20 @@ public class SourceSessionTests : IAsyncLifetime
         Assert.Contains("</channel​>", content, StringComparison.Ordinal);
     }
 
-    private void OpenSession(string session, string directory)
+    private void OpenSession(string session, string directory) => OpenSession(_alex, session, directory);
+
+    private static string Statusline(TestNode node, string directory)
     {
-        _alex.Sessions.Open.Add(session);
-        _alex.Node.RegisterProject(directory, session);
+        var stdout = new StringWriter();
+        Rtfc.Cli.Commands.Statusline(new Rtfc.Cli.CommandContext(node.Home, stdout, new StringWriter(), Ct),
+            new StringReader($$"""{"cwd":{{System.Text.Json.Nodes.JsonValue.Create(directory)!.ToJsonString()}}}"""), stdinRedirected: true);
+        return stdout.ToString().Trim();
+    }
+
+    private static void OpenSession(TestNode node, string session, string directory)
+    {
+        node.Sessions.Open.Add(session);
+        node.Node.RegisterProject(directory, session);
     }
 
     private static SourceEvent Event(string id, string entity, string type, string actor, string title, string summary, DateTimeOffset at) =>

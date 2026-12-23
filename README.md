@@ -168,7 +168,8 @@ You'll see `📨 1 · sasha` when something is waiting, `📨 1 · sasha → pay
 waits in another of your projects, `📤 2` when replies wait in your outbox, `💤 away` when
 you are away, `🎫 3` when tickets, `📄 2` when pages, `🔀 1` when pull requests and `💬 1`
 when feed items from a source wait in the project you are in, `⚠ rtfc: 1 pending` when a subscription there waits
-for your approval, `⚠ rtfc: outlook failing` when one of its sources has been failing for ten minutes, and nothing
+for your approval, `⚠ rtfc: outlook failing` when one of its sources has been failing for ten minutes,
+`⚠ rtfc: teams held back` when items wait for a session-mode subscription's hourly limit, and nothing
 otherwise. `refreshInterval` (seconds) keeps the counter
 current while you're idle.
 
@@ -497,14 +498,23 @@ or waiting on a question of its own, the item waits until that turn is over, and
 in the inbox says so. Several items that arrive together go in one turn after another. An
 item that arrives while no session is open in the project waits in the inbox, and the
 session that opens next is offered it, oldest first, from the last week, starting about 15
-seconds after it opens. The same goes for a contact's message for your designated session.
+seconds after it opens. So is an item with new events no session was shown yet. The same goes for a contact's message for your designated session.
 After you interrupt a turn with Esc, anything waiting goes in once Claude Code reports the
 session idle; if it doesn't, the next turn you finish releases it. Every push has to show up in the session; if one does not, rtfc stops sending
 that session more, the status line shows `⚠ rtfc: pushes not showing`, and the items wait
 in the inbox until the session is restarted with the flag.
 
-A subscription sends at most twenty items an hour into a session; the rest wait in the
-inbox. With no session open in the project the item waits too, and its note says so. A
+An item that changes again while it waits for the session goes in once, with everything
+that happened meanwhile. When an item goes in again, Claude is told which of its events are
+new since it was last shown. If the session already saw every event in a waiting item, for
+example because a newer session in the project got it first, that push is dropped.
+
+A subscription sends at most twenty different items an hour into a session. More pushes of
+an item already sent that hour don't count again, so a chat that keeps going costs one item
+however many lines it gets. One item can go in at most 120 times an hour. Anything over
+either limit waits in the inbox, the status line shows `⚠ rtfc: teams held back`, and it
+goes in by itself once the hour has room. With no session open in the project the item
+waits too, and its note says so. A
 ticket can talk Claude into proposing something, and that is where it ends: you pick,
 you confirm, and a "nothing to do" can at most turn a notification into one line.
 
@@ -633,6 +643,7 @@ project's `.claude/rtfc.local.json` (step 9).
 | The status line says `⚠ rtfc: 1 pending` | A subscription in `.claude/rtfc.local.json` waits for you. `/rtfc:sources-approve` in a session in that project; an entry you edit goes back to pending. |
 | Nothing arrives from a source | `/rtfc:sources` (or `rtfc sources`) shows each subscription's status, how far it has read and its last error. A new subscription starts from the moment you approved it; your own actions never notify you; polling happens only while a session is open; and the JQL, space or repository must match what you expect. `rtfcd.log` logs each subscription's first poll. |
 | The status line says `⚠ rtfc: outlook failing` | That source has been failing for over ten minutes, so nothing new comes in from it; the notice from rtfc in the inbox says since when and why. `/rtfc:sources` shows its error now. A feed's error comes from its command; a service's, from the service. The warning and the notice clear themselves once it works again. |
+| The status line says `⚠ rtfc: teams held back` | That session-mode subscription reached its hourly limit: twenty different items, or 120 pushes in all. What is over it waits in the inbox with a note and goes into the session by itself once the hour has room; `/rtfc:inbox` shows it now. |
 | A subscription shows `error` and the token was refused | The token expired (Atlassian tokens last at most a year), or it is an unscoped token on Bitbucket, which needs one created with scopes. `rtfc account add <name> …` again, in a terminal, stores a new one. |
 | Session mode: a source item never shows up in the session | Was the session started with `--dangerously-load-development-channels plugin:rtfc@rtfc`, and is it open in the item's project (the git root of the folder with `.claude/rtfc.local.json`)? The item's note in `rtfc inbox` says where it went, or that no session was open, or that the subscription used its twenty pushes for the hour. |
 | Session mode: an item or message says it is waiting for the session to finish | The session is in the middle of a turn; it goes in when the turn ends. If the session sits idle and it still waits, the hook missed the end of a turn, for instance after an interrupt: send any prompt and let the turn finish, or restart the session. |

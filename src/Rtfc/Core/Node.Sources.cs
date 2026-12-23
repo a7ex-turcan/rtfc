@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -47,13 +48,9 @@ public sealed partial class Node
     private static readonly TimeSpan RefusalRetry = TimeSpan.FromMinutes(1);
     private readonly ConcurrentDictionary<string, int> _refusals = new(StringComparer.Ordinal);
 
-    /// <summary>Pushes into a session per subscription per hour (spec §10.4): a busy ticket must not flood the session.</summary>
-    public const int SourcePushesPerHour = 20;
-
     private readonly Channel<bool> _sourcesKick = Channel.CreateBounded<bool>(new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropWrite });
     private readonly Dictionary<string, string> _subscriptionFileErrors = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, (string ProjectId, DateTimeOffset Since)> _openSessions = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, ConcurrentQueue<DateTimeOffset>> _sourcePushes = new(StringComparer.Ordinal);
     private Task? _sourcesLoop;
 
     /// <summary>Raised after every tick of the source loop, whether or not anything was polled. Tests wait on it.</summary>
@@ -223,6 +220,7 @@ public sealed partial class Node
 
         // Streams report on their own threads; this sees what they recorded too.
         ReportOutages(groups, accounts);
+        ReleaseHeldBack();
     }
 
     private void Fail(IEnumerable<SubscriptionRow> group, SourceCursorRow? cursor, string reason, bool permanent, DateTimeOffset now, TimeSpan? retryAfter = null)
@@ -283,58 +281,68 @@ public sealed partial class Node
     /// <summary>
     /// <c>session</c> mode (spec §10.4): the item goes into the newest Claude Code session open in its project, as a channel event,
     /// behind the plugin's accept gate. It stays parked either way, because Claude Code drops a push it cannot deliver without a
-    /// word; the note says where it went. Capped per subscription per hour, so a storm of ticket updates cannot flood a session.
+    /// word; the note says where it went. Capped per subscription per hour (<see cref="OverSourceCap"/>), so a storm of new
+    /// tickets or chats cannot flood a session; an item already waiting for that session merges into the push that waits.
+    /// False when the cap holds the item back, which then goes in once the hour has room (<see cref="ReleaseHeldBack"/>).
     /// </summary>
-    private void PushSourceItem(SubscriptionRow subscription, InboxMessage item)
+    private bool PushSourceItem(SubscriptionRow subscription, InboxMessage item)
     {
         if (_sessions is null || _db.GetProject(subscription.ProjectId) is not { } project)
         {
-            return;
+            return true;
         }
 
         var now = _clock.GetUtcNow();
-        var recent = _sourcePushes.GetOrAdd(subscription.Id, _ => new ConcurrentQueue<DateTimeOffset>());
-        while (recent.TryPeek(out var oldest) && now - oldest > RateWindow)
-        {
-            recent.TryDequeue(out _);
-        }
-
         string Sent(DateTimeOffset at) => $"Sent into your Claude Code session in {project.Name}, at {Timestamps.Format(at)}.";
         var note = $"Not sent into a session: none is open in {project.Name}. It waits here.";
         var session = _openSessions.Where(s => s.Value.ProjectId == project.Id).OrderByDescending(s => s.Value.Since).Select(s => s.Key).FirstOrDefault();
-        if (recent.Count >= SourcePushesPerHour)
+        if ((session is null || !IsHeld(session, item.Id)) && OverSourceCap(subscription.Id, item.Id, now) is { } capped)
         {
-            note = $"Not sent into a session: this subscription already sent {SourcePushesPerHour} items into your session this hour. It waits here.";
-            _db.SetAutoState(item.Id, InboxState.Parked, note, draft: null, countAttempt: false, now);
+            SetHeldBack(subscription.Id, item.Id, held: true);
+            _db.SetAutoState(item.Id, InboxState.Parked, capped, draft: null, countAttempt: false, now);
+            _logger.LogInformation("Source item {Entity} in {Project}: {Note}", item.EntityKey, project.Name, capped);
+            return false;
         }
-        else if (session is null)
+
+        SetHeldBack(subscription.Id, item.Id, held: false);
+        if (session is null)
         {
             _db.SetAutoState(item.Id, InboxState.Parked, note, draft: null, countAttempt: false, now);
         }
         else
         {
-            PushOrHold(session, new SessionEvent(item.Id, SourceTypeOf(item.EntityKey), SourceSessionPrompt(item, project), InboxKind.Source), Sent, outcome =>
+            PushOrHold(session, SourceSessionEvent(item, project), Sent, outcome =>
             {
                 note = outcome switch
                 {
                     PushOutcome.Sent => Sent(now),
-                    PushOutcome.Held => $"Waiting for your Claude Code session in {project.Name} to finish what it is doing; it goes in when the turn ends.",
+                    PushOutcome.Held or PushOutcome.Merged => $"Waiting for your Claude Code session in {project.Name} to finish what it is doing; it goes in when the turn ends.",
                     PushOutcome.NotShown => $"Not sent into your Claude Code session in {project.Name}: it does not show rtfc's pushes, most likely because it was started without {ChannelsFlag}. Restart it with that flag and this is offered again. It waits here.",
                     _ => note,
                 };
+
+                // Held counts toward the hourly cap now, so a storm of updates cannot pile up behind a busy session. A push merged
+                // into one already waiting is not another push.
                 var counted = outcome is PushOutcome.Sent or PushOutcome.Held;
                 if (counted)
                 {
-                    // Held counts toward the hourly cap now, so a storm of updates cannot pile up behind a busy session.
-                    recent.Enqueue(now);
+                    CountSourcePush(subscription.Id, item.Id, now);
                 }
 
                 _db.SetAutoState(item.Id, InboxState.Parked, note, draft: null, countAttempt: counted, now);
-            }, EventHistory(item) is [.., var newest] ? newest.ExternalId : null);
+            }, NewestEventId(item), () => _db.GetMessage(item.Id) is { State: InboxState.Parked } current && HasUnshownEvents(current)
+                ? (SourceSessionEvent(current, project), NewestEventId(current))
+                : null);
         }
 
         _logger.LogInformation("Source item {Entity} in {Project}: {Note}", item.EntityKey, project.Name, note);
+        return true;
     }
+
+    private SessionEvent SourceSessionEvent(InboxMessage item, ProjectRow project) =>
+        new(item.Id, SourceTypeOf(item.EntityKey), SourceSessionPrompt(item, project), InboxKind.Source);
+
+    private static string? NewestEventId(InboxMessage item) => EventHistory(item) is [.., var newest] ? newest.ExternalId : null;
 
     /// <summary>
     /// What Claude sees for a pushed source item: rtfc's framing (the gist, one question with the actions plus "Nothing to do",
@@ -352,8 +360,14 @@ public sealed partial class Node
             lines.Append("URL: ").Append(Defuse(url)).Append('\n');
         }
 
-        lines.Append("Events, oldest first:");
-        foreach (var e in EventHistory(item))
+        // An item that goes in again says where what the session saw ends, so a chat's new lines stand out from the ones before.
+        var history = EventHistory(item);
+        var shown = _db.GetSeenEvent(item.Id) is { } seen ? Array.FindLastIndex(history, e => e.ExternalId == seen) : -1;
+        var fresh = history.Length - 1 - shown;
+        lines.Append(shown >= 0 && fresh > 0
+            ? $"Events, oldest first; the last {fresh.ToString(CultureInfo.InvariantCulture)} came in since it was last shown:"
+            : "Events, oldest first:");
+        foreach (var e in history)
         {
             lines.Append("\n- ").Append(Timestamps.Format(e.OccurredAt)).Append(" · ").Append(e.EventType).Append(" · ").Append(Defuse(e.Actor)).Append(": ").Append(Defuse(e.Summary));
         }

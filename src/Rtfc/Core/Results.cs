@@ -190,11 +190,12 @@ public sealed record StatusGlobal(int Parked, string[] From, int Pending = 0);
 /// One project's line in <c>status.json</c>: messages addressed to it (spec §7.6) and, from Phase 8, its source items.
 /// <c>PushesNotShown</c> is true while a session open there does not show rtfc's pushes (spec §7.3). <c>Feeds</c> counts
 /// items from feed sources (spec §10.1). <c>Failing</c> names the accounts of its sources that have failed long enough for
-/// the user to be told (spec §10.6).
+/// the user to be told (spec §10.6), <c>HeldBack</c> those of its <c>session</c>-mode subscriptions with items waiting for the
+/// hourly cap (spec §10.4).
 /// </summary>
 public sealed record ProjectStatus(
     string Name, int Parked, string[] From, int Reviews = 0, int Tickets = 0, int PendingSubscriptions = 0, int Pages = 0, bool? PushesNotShown = null, int Feeds = 0,
-    string[]? Failing = null);
+    string[]? Failing = null, string[]? HeldBack = null);
 
 /// <summary>The contents of <c>status.json</c> (spec §11). <c>Projects</c> is keyed by the project's normalized root (<see cref="ProjectPaths.Key"/>).</summary>
 public sealed record StatusSnapshot(StatusGlobal Global, Dictionary<string, ProjectStatus> Projects, bool Away);

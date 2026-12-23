@@ -138,6 +138,82 @@ public class SessionIdleTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_chat_that_keeps_going_while_the_session_is_busy_goes_in_once_with_everything_said_meanwhile()
+    {
+        SessionActivity.MarkBusy(_alex.Home, Session);
+        foreach (var (line, minute) in new[] { ("a", 0), ("b", 1), ("c", 2) })
+        {
+            _jira.Queue(Event(line, "jira:PAY-1", T0.AddMinutes(minute)));
+            await _alex.Node.PollDueAsync(Ct);
+        }
+
+        var id = Assert.Single(_alex.Node.ListInbox(InboxState.Parked)).Id;
+        Assert.Equal(1, _alex.Database.GetMessage(id)!.AutoAttempts);
+
+        SessionActivity.MarkIdle(_alex.Home, Session);
+        _alex.Node.FlushHeldPushes();
+        _alex.Node.FlushHeldPushes();
+
+        var pushed = Assert.Single(_alex.Sessions.Pushed).Event;
+        Assert.Equal(3, pushed.Content.Split("Dan assigned it to you").Length - 1);
+        Assert.Equal(DismissStatus.Dismissed, _alex.Node.Dismiss(id).Status);
+    }
+
+    [Fact]
+    public async Task What_waits_after_a_dismissal_goes_in_once_with_only_the_news_marked_as_new()
+    {
+        // The item goes in; mid-turn two more events wait behind it.
+        _jira.Queue(Event("a", "jira:PAY-1", T0));
+        await _alex.Node.PollDueAsync(Ct);
+        var id = Assert.Single(_alex.Sessions.Pushed).Event.Id;
+        SessionActivity.MarkBusy(_alex.Home, Session);
+        _jira.Queue(Event("b", "jira:PAY-1", T0.AddMinutes(1)));
+        await _alex.Node.PollDueAsync(Ct);
+        _jira.Queue(Event("c", "jira:PAY-1", T0.AddMinutes(2)));
+        await _alex.Node.PollDueAsync(Ct);
+
+        // The session opens it, so it has seen all three, and dismisses it. Then one more line comes in.
+        _alex.Node.Open(id);
+        Assert.Equal(DismissStatus.Dismissed, _alex.Node.Dismiss(id).Status);
+        _jira.Queue(Event("d", "jira:PAY-1", T0.AddMinutes(3)));
+        await _alex.Node.PollDueAsync(Ct);
+
+        // The turn ends: one push, with the news marked, and nothing after it that only repeats what was seen.
+        SessionActivity.MarkIdle(_alex.Home, Session);
+        _alex.Node.FlushHeldPushes();
+        _alex.Node.FlushHeldPushes();
+        Assert.Equal([id, id], _alex.Sessions.Pushed.Select(p => p.Event.Id));
+        var content = _alex.Sessions.Pushed[1].Event.Content;
+        Assert.Contains("Events, oldest first; the last 1 came in since it was last shown:", content);
+        Assert.Equal(4, content.Split("Dan assigned it to you").Length - 1);
+    }
+
+    [Fact]
+    public async Task A_waiting_push_whose_every_event_was_shown_meanwhile_is_dropped()
+    {
+        // The older session is busy, so the item waits for it.
+        SessionActivity.MarkBusy(_alex.Home, Session);
+        _jira.Queue(Event("a", "jira:PAY-1", T0));
+        await _alex.Node.PollDueAsync(Ct);
+        Assert.Empty(_alex.Sessions.Pushed);
+
+        // A newer session opens in the project and is shown the item, new event and all.
+        const string newer = "6c3d0e2f-8a4b-4f9c-b7d1-e2f3a4b5c6d7";
+        _alex.Sessions.Open.Add(newer);
+        _alex.Node.RegisterProject(_project, newer);
+        _jira.Queue(Event("b", "jira:PAY-1", T0.AddMinutes(1)));
+        await _alex.Node.PollDueAsync(Ct);
+        Assert.Equal(newer, Assert.Single(_alex.Sessions.Pushed).Session);
+
+        // The older one's turn ends: what waited for it has nothing left to show, and the note still says where it was shown.
+        SessionActivity.MarkIdle(_alex.Home, Session);
+        _alex.Node.FlushHeldPushes();
+        _alex.Node.FlushHeldPushes();
+        Assert.Single(_alex.Sessions.Pushed);
+        Assert.Contains("Sent into your Claude Code session in payments-api", Assert.Single(_alex.Node.ListInbox(InboxState.Parked)).Note);
+    }
+
+    [Fact]
     public async Task An_item_opened_before_a_new_event_is_opened_again_before_it_can_be_dismissed_and_one_never_shown_dismisses_as_before()
     {
         SessionActivity.MarkBusy(_alex.Home, Session);

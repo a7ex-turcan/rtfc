@@ -29,10 +29,15 @@ public sealed record SessionPushSettings(TimeSpan Check, TimeSpan Settle, TimeSp
 /// </summary>
 public sealed partial class Node
 {
-    private enum PushOutcome { Sent, Held, NotOpen, NotShown }
+    /// <summary><c>Merged</c>: the item already had a push waiting for that session, which now stands for this one too.</summary>
+    private enum PushOutcome { Sent, Held, Merged, NotOpen, NotShown }
 
-    /// <summary>A push waiting for its session to go idle. <c>ShownEvent</c> is a source item's newest event as of the push, recorded once it goes in.</summary>
-    private sealed record HeldPush(string MessageId, SessionEvent Event, Func<DateTimeOffset, string> SentNote, string? ShownEvent);
+    /// <summary>
+    /// A push waiting for its session to go idle. <c>ShownEvent</c> is a source item's newest event as of the push, recorded once it
+    /// goes in. <c>Refresh</c>, for a source item, builds the push again from the item as it stands when it goes in, or says there is
+    /// nothing left to show: the session was shown every event in it meanwhile.
+    /// </summary>
+    private sealed record HeldPush(string MessageId, SessionEvent Event, Func<DateTimeOffset, string> SentNote, string? ShownEvent, Func<(SessionEvent Event, string? ShownEvent)?>? Refresh = null);
 
     /// <summary>A push sent into a session and not yet seen there. <c>Since</c> moves on while the session is busy.</summary>
     private sealed record UnseenPush(SessionEvent Event, DateTimeOffset SentAt, DateTimeOffset Since);
@@ -58,9 +63,13 @@ public sealed partial class Node
     /// Sends the push now if the session is idle and nothing of its waits ahead, else holds it. <paramref name="record"/> writes the
     /// item's note for the outcome and runs under the lock, so a held item's note is written before a flush can send it.
     /// <paramref name="shownEvent"/> is a source item's newest event as of this push: once the push goes in, the item counts as
-    /// shown up to it, and a dismissal covers no further (spec §10.3).
+    /// shown up to it, and a dismissal covers no further (spec §10.3). An item waits at most once per session: a push for an item
+    /// already waiting takes that one's place in the line, so a chat that keeps going while the session is busy goes in once, with
+    /// everything said meanwhile, through <paramref name="refresh"/>.
     /// </summary>
-    private PushOutcome PushOrHold(string session, SessionEvent sessionEvent, Func<DateTimeOffset, string> sentNote, Action<PushOutcome> record, string? shownEvent = null)
+    private PushOutcome PushOrHold(
+        string session, SessionEvent sessionEvent, Func<DateTimeOffset, string> sentNote, Action<PushOutcome> record, string? shownEvent = null,
+        Func<(SessionEvent Event, string? ShownEvent)?>? refresh = null)
     {
         if (_sessions is null)
         {
@@ -97,12 +106,31 @@ public sealed partial class Node
                     _held[session] = list = [];
                 }
 
-                list.Add(new HeldPush(sessionEvent.Id, sessionEvent, sentNote, shownEvent));
-                outcome = PushOutcome.Held;
+                var push = new HeldPush(sessionEvent.Id, sessionEvent, sentNote, shownEvent, refresh);
+                var already = list.FindIndex(h => h.MessageId == sessionEvent.Id);
+                if (already >= 0)
+                {
+                    list[already] = push;
+                    outcome = PushOutcome.Merged;
+                }
+                else
+                {
+                    list.Add(push);
+                    outcome = PushOutcome.Held;
+                }
             }
 
             record(outcome);
             return outcome;
+        }
+    }
+
+    /// <summary>Whether an item has a push waiting for that session to go idle.</summary>
+    private bool IsHeld(string session, string id)
+    {
+        lock (_pushLock)
+        {
+            return _held.TryGetValue(session, out var list) && list.Exists(h => h.MessageId == id);
         }
     }
 
@@ -280,7 +308,8 @@ public sealed partial class Node
     /// <summary>
     /// A session opened (issue #2): offer it what never reached a session while none was there, oldest first, through the same
     /// guards, caps, idle hold and gate as a live push. Source items of its project in <c>session</c> mode, and messages from
-    /// contacts that designate this session. The first goes in only after the open grace, once the session's channel is live.
+    /// contacts that designate this session; a source item that went in before counts while it has events no session was shown.
+    /// The first goes in only after the open grace, once the session's channel is live.
     /// </summary>
     private void OfferWaiting(string session, ProjectRow project)
     {
@@ -292,7 +321,15 @@ public sealed partial class Node
         var contacts = _db.ListContacts().Where(c => c.Status == ContactStatus.Active).ToDictionary(c => c.PersonId, StringComparer.Ordinal);
         var subscriptions = new Dictionary<string, SubscriptionRow?>(StringComparer.Ordinal);
         var offered = 0;
-        foreach (var item in _db.ListNeverPushed(_clock.GetUtcNow() - OfferWindow))
+        var since = _clock.GetUtcNow() - OfferWindow;
+
+        // What never went in, and source items whose newest events never did: a follow-up that waited for a session that went away,
+        // or for the hourly cap when the daemon restarted.
+        var waiting = _db.ListNeverPushed(since)
+            .Concat(_db.ListShownSourceItems(since).Where(m => UnseenEvents(m) > 0))
+            .DistinctBy(m => m.Id, StringComparer.Ordinal)
+            .OrderBy(m => m.ReceivedAt);
+        foreach (var item in waiting)
         {
             if (item.Kind == InboxKind.Source)
             {
@@ -333,6 +370,7 @@ public sealed partial class Node
         var sent = new List<HeldPush>();
         var dropped = new List<HeldPush>();
         var notShown = new List<(string Session, HeldPush Push)>();
+        var alreadyShown = new List<(string Session, HeldPush Push)>();
         var now = _clock.GetUtcNow();
         lock (_pushLock)
         {
@@ -364,6 +402,17 @@ public sealed partial class Node
                     if (_db.GetMessage(next.MessageId) is not { State: InboxState.Parked })
                     {
                         continue; // answered, dismissed or gone while it waited
+                    }
+
+                    if (next.Refresh is { } refresh)
+                    {
+                        if (refresh() is not { } fresh)
+                        {
+                            alreadyShown.Add((session, next));
+                            continue;
+                        }
+
+                        next = next with { Event = fresh.Event, ShownEvent = fresh.ShownEvent };
                     }
 
                     if (_sessions.TryPush(session, next.Event))
@@ -407,6 +456,12 @@ public sealed partial class Node
         {
             _db.UncountAttempt(push.MessageId);
             _db.SetMessageNote(push.MessageId, NotShownNote(session, push.Event), now);
+        }
+
+        // Its note stays: whatever showed it every event wrote the one that is true now.
+        foreach (var (session, push) in alreadyShown)
+        {
+            _logger.LogInformation("Held push {Id} for {Session} dropped: it was shown every event in it while it waited", push.MessageId, session);
         }
 
         if (sent.Count > 0 || dropped.Count > 0 || notShown.Count > 0)

@@ -58,7 +58,9 @@ chosen one, then "Dismiss" or "Keep" once the action is done. The hook turns eac
 a `GateOutcome` for the daemon (`Later`, `NoAction`, `Dismissed`, `Kept`); a turn that ends
 without asking dismisses the item with a note (`GateOutcome.NothingToDo`). Every push, a
 contact's message or a source item, waits for the session to be idle: the hook marks it busy
-and idle (`SessionActivity`), and `Node.SessionPushes.cs` holds and releases the pushes.
+and idle (`SessionActivity`), and `Node.SessionPushes.cs` holds and releases the pushes, one waiting
+push per item. A session-mode subscription sends at most twenty different items an hour, and what
+that holds back goes in once the hour has room (`Node.SourceCaps.cs`).
 
 The daemon can be always on, opt-in (§3.1): `rtfc daemon always-on on` sets `alwaysOn`, which
 the daemon re-reads, and registers a login item (`Daemon/LoginItems.cs`). Login items refuse

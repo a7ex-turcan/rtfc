@@ -118,7 +118,7 @@ public sealed class TestNode : IAsyncDisposable
     public static async Task<TestNode> StartAsync(
         string handle, string device, AutoAnswerConfig? autoAnswer = null, OutboxSettings? outbox = null,
         IReadOnlyList<Rtfc.Core.Sources.ISourceAdapter>? adapters = null, SourceSettings? sources = null, SessionPushSettings? pushes = null,
-        Rtfc.Core.Sources.IFeedStreamer? streamer = null)
+        Rtfc.Core.Sources.IFeedStreamer? streamer = null, TimeProvider? clock = null)
     {
         var temp = new TempHome();
         var self = IdentityStore.Create(temp.Home, handle, device, DateTimeOffset.UtcNow);
@@ -129,7 +129,7 @@ public sealed class TestNode : IAsyncDisposable
         var node = new Node(
             temp.Home, self, db, transport,
             new NodeOptions(["127.0.0.1"], autoAnswer ?? new AutoAnswerConfig(), outbox ?? DefaultOutbox, sources, pushes ?? ImmediatePushes), claude,
-            TimeProvider.System, NullLogger.Instance, sessions, adapters, streamer);
+            clock ?? TimeProvider.System, NullLogger.Instance, sessions, adapters, streamer);
         await node.StartAsync(TestContext.Current.CancellationToken);
         return new TestNode(temp, node, db, transport, claude, sessions);
     }
@@ -153,4 +153,14 @@ public sealed class TestNode : IAsyncDisposable
         await Node.DisposeAsync();
         _temp.Dispose();
     }
+}
+
+/// <summary>A clock a test moves by hand, for windows such as the hourly caps. Timers still run on real time.</summary>
+public sealed class ManualClock(DateTimeOffset now) : TimeProvider
+{
+    private DateTimeOffset _now = now;
+
+    public override DateTimeOffset GetUtcNow() => _now;
+
+    public void Advance(TimeSpan by) => _now += by;
 }
