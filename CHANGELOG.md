@@ -20,6 +20,10 @@ below as its notes. GitHub Releases only: rtfc is not on NuGet, by decision.
 
 ## [Unreleased]
 
+Nothing yet. Next is Phase 5, one person on several devices.
+
+## [0.18.0] - 2026-12-24
+
 ### Added
 
 - GitHub as a source (roadmap 8e). `rtfc account add <name> --type github` takes a
@@ -652,7 +656,8 @@ LAN, and third-party sources.
   loopback and the real daemon on a real socket, and `scripts/e2e.sh` for the whole story
   with two daemons on one machine.
 
-[Unreleased]: https://github.com/a7ex-turcan/rtfc/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/a7ex-turcan/rtfc/compare/v0.18.0...HEAD
+[0.18.0]: https://github.com/a7ex-turcan/rtfc/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/a7ex-turcan/rtfc/compare/v0.16.1...v0.17.0
 [0.16.1]: https://github.com/a7ex-turcan/rtfc/compare/v0.16.0...v0.16.1
 [0.16.0]: https://github.com/a7ex-turcan/rtfc/compare/v0.15.1...v0.16.0
