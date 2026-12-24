@@ -15,7 +15,7 @@ copy-pasting Claude output between terminals and chat windows.
 - **Auto-answer is opt-in, per contact.** Either in your own session, where Claude gives
   you the gist and asks Accept or Decline before it acts, or by a separate, read-only,
   scoped Claude while you are away.
-- **Sources.** Jira, Confluence and Bitbucket notifications land in the same inbox, scoped
+- **Sources.** Jira, Confluence, Bitbucket and GitHub notifications land in the same inbox, scoped
   to the project they belong to: one item per ticket, page or pull request with what
   happened and who did it. rtfc only ever reads from a source.
 
@@ -28,7 +28,7 @@ on one LAN or VPN exchange messages between their Claude Code sessions; a contac
 straight into your live session, where Claude asks you Accept or Decline and then acts; a
 scoped, read-only Claude can answer while you are away; replies to someone who has gone
 wait until they are back; a message can be sent to one of the other person's projects; and
-Jira, Confluence and Bitbucket Cloud notifications land in the project they belong to, or
+Jira, Confluence, Bitbucket Cloud and GitHub notifications land in the project they belong to, or
 straight in your session, where Claude proposes what to do and you confirm.
 See [`CHANGELOG.md`](CHANGELOG.md) for what is in and what is not, and
 [`docs/spec.md`](docs/spec.md) for the design.
@@ -340,7 +340,7 @@ Removal is local and immediate: Sasha's devices are refused from now on, and a n
 either way makes you contacts again. Block also refuses every future invite exchange with
 her, from either side. Neither needs her cooperation.
 
-### 9. Watch Jira, Confluence and Bitbucket from your inbox
+### 9. Watch Jira, Confluence, Bitbucket and GitHub from your inbox
 
 Tickets, pages and pull requests that involve you can land in the same inbox, scoped to the
 project they belong to. Three steps, all yours: an account, a subscription, an approval.
@@ -360,8 +360,8 @@ It asks for the token with hidden input, checks it against the service, and stor
 `~/.claude/rtfc/keys/accounts/jira-work.token`, readable only by you. The token never goes
 on a command line, through a slash command or through Claude, and rtfc only ever uses it
 to read. `rtfc account list` and `rtfc account remove <name>` are the rest. The daemon
-reaches the site over HTTPS, so the machine needs a way out to `atlassian.net` and
-`api.bitbucket.org`.
+reaches the site over HTTPS, so the machine needs a way out to `atlassian.net`,
+`api.bitbucket.org` and `api.github.com`.
 
 **The subscription.** In the project you want the tickets in, create
 `.claude/rtfc.local.json` (it is gitignored by the same convention as Claude Code's
@@ -405,11 +405,37 @@ request you wrote, review or have approved, requested changes on or commented on
 naming you on a pull request you have no part in is not seen. One item per pull request,
 shown as `🔀 N` in the status line.
 
+GitHub takes a fine-grained personal access token, made under Settings, Developer settings,
+Personal access tokens, Fine-grained tokens, or from
+[this pre-filled form](https://github.com/settings/personal-access-tokens/new?name=rtfc&description=rtfc+reads+pull+requests&pull_requests=read&statuses=read):
+the organization that owns the repository as its resource owner, only the repositories you
+want, and read-only access to Pull requests and Commit statuses. If the organization
+requires approval of fine-grained tokens, nothing private comes through until an owner
+approves it, and `/rtfc:sources` says so. Then `rtfc account add gh-work --type github`,
+with no `--url` for github.com and no `--login`, since the token says whose it is, and one
+subscription per repository:
+`{ "account": "gh-work", "type": "github", "repo": "acme/payments-api" }`. It brings review
+requests, including one made after the pull request was opened and a re-request, and on
+your own pull requests other people's comments and reviews, approvals, requested changes,
+merges, closes without a merge and failed checks on the newest commit. On any pull request
+in the repository, yours, one you review or one you have no part in, it also brings
+comments that name you (`@you`) and replies in a review thread you started or wrote in. A
+review with several inline comments is one event, and a check that fails again on the same
+commit is not news twice. GitHub does not show a fine-grained token the check runs, which is
+where GitHub Actions reports, so a failing job arrives as "Checks failed on the newest
+commit" without its name; commit statuses, which other CI services post, are named. Your
+own actions and anything a bot writes never count. An
+account that posts like a bot but is a person to GitHub goes in
+`"ignore": ["ci-user"]`, and a review request to a team you are on counts once the team is
+in `"teams": ["platform"]`. One item per pull request, shown as `🔀 N`.
+
 To also hear about every pull request a teammate opens in the repository, reviewers or not,
+on Bitbucket or GitHub,
 add `opened` to the subscription's `events`, for example
 `"events": ["review_requested", "comment_on_mine", "reply_to_me", "mentioned", "opened"]`.
 It is opt-in: a subscription without `events` never gets it. A draft arrives as "opened it
-as a draft". If you are a reviewer on the new pull request you get `review_requested` instead,
+as a draft", and on GitHub a draft that is later marked ready arrives as "marked it ready
+for review". If you are a reviewer on the new pull request you get `review_requested` instead,
 not both, and anything that happens on it later lands on the same item.
 
 **A feed** is for anything rtfc has no adapter for, such as a chat app that only runs in a
@@ -468,7 +494,7 @@ subscriptions and their health, and `/rtfc:project-forget <dir>` stops polling a
 and drops its items.
 
 rtfc never writes to a source. Ask Claude to comment on a ticket or approve a pull request
-and it will use the tools you already have, such as the Atlassian MCP server or a browser,
+and it will use the tools you already have, such as the Atlassian MCP server, `gh` or a browser,
 with their own permission prompts. Replying to a source item with `inbox_reply` is refused.
 
 #### Into your session: Claude proposes, you pick, you confirm
@@ -544,7 +570,7 @@ you confirm, and a "nothing to do" can at most turn a notification into one line
   `<contact_message untrusted="true">` and is told to confirm with you before doing
   anything a message asks. Claude Code's normal permission prompts remain the backstop, and
   in session mode the plugin's hooks block every tool until you accept the message.
-- **Sources are read, never written.** The daemon polls Jira, Confluence and Bitbucket with
+- **Sources are read, never written.** The daemon polls Jira, Confluence, Bitbucket and GitHub with
   your token from a cursor, keeps one item per ticket, page or pull request, and shows it
   wrapped as `<source_item untrusted="true">`. The token lives in a private file, is never a
   tool result, and a subscription starts only after `rtfc sources approve`. Acting on an
@@ -644,6 +670,7 @@ project's `.claude/rtfc.local.json` (step 9).
 | Nothing arrives from a source | `/rtfc:sources` (or `rtfc sources`) shows each subscription's status, how far it has read and its last error. A new subscription starts from the moment you approved it; your own actions never notify you; polling happens only while a session is open; and the JQL, space or repository must match what you expect. `rtfcd.log` logs each subscription's first poll. |
 | The status line says `⚠ rtfc: outlook failing` | That source has been failing for over ten minutes, so nothing new comes in from it; the notice from rtfc in the inbox says since when and why. `/rtfc:sources` shows its error now. A feed's error comes from its command; a service's, from the service. The warning and the notice clear themselves once it works again. |
 | The status line says `⚠ rtfc: teams held back` | That session-mode subscription reached its hourly limit: twenty different items, or 120 pushes in all. What is over it waits in the inbox with a note and goes into the session by itself once the hour has room; `/rtfc:inbox` shows it now. |
+| A GitHub subscription shows `error`: GitHub shows the token no repository | The token was made for another resource owner or without that repository, or the organization requires approval of fine-grained tokens and no owner has approved it yet; until then it reads only public repositories. Fix the token on GitHub; the next poll tries again. |
 | A subscription shows `error` and the token was refused | The token expired (Atlassian tokens last at most a year), or it is an unscoped token on Bitbucket, which needs one created with scopes. `rtfc account add <name> …` again, in a terminal, stores a new one. |
 | Session mode: a source item never shows up in the session | Was the session started with `--dangerously-load-development-channels plugin:rtfc@rtfc`, and is it open in the item's project (the git root of the folder with `.claude/rtfc.local.json`)? The item's note in `rtfc inbox` says where it went, or that no session was open, or that the subscription used its twenty pushes for the hour. |
 | Session mode: an item or message says it is waiting for the session to finish | The session is in the middle of a turn; it goes in when the turn ends. If the session sits idle and it still waits, the hook missed the end of a turn, for instance after an interrupt: send any prompt and let the turn finish, or restart the session. |
@@ -663,8 +690,10 @@ project's `.claude/rtfc.local.json` (step 9).
   in a separate terminal is the workaround.
 - Projects are addressed by folder name. Two of yours with the same name can't be told
   apart, so a message for that name lands in the shared inbox with a note.
-- Sources: Jira, Confluence and Bitbucket Cloud; GitHub and the Data Center editions are
-  not there. Confluence brings comments, not page edits, and knows at most two hundred
+- Sources: Jira, Confluence, Bitbucket Cloud and GitHub; the Atlassian Data Center editions
+  and GitHub issues are not there. GitHub reads the newest 30 timeline items of each pull
+  request that changed, and counts a review request to a team only for the teams a
+  subscription lists. Confluence brings comments, not page edits, and knows at most two hundred
   watched pages per subscription. Bitbucket is one repository per subscription, since the
   user-wide pull-request endpoints are gone, and a mention in a pull-request comment is
   matched by your account id or uuid in the text. Subscriptions read
@@ -693,7 +722,8 @@ project's `.claude/rtfc.local.json` (step 9).
 | 8b ✅ | Source items into your session: Claude proposes actions, you pick and confirm, or nothing to do |
 | 8c ✅ | Confluence Cloud: comments on your pages, replies to you, mentions |
 | 8d ✅ | Bitbucket Cloud: review requests, and comments, approvals, changes, merges and failed builds on your pull requests |
-| 8e | GitHub; `prepare` mode |
+| 8e ✅ | GitHub: review requests, mentions and replies on any pull request in the repository, and comments, reviews, merges and failed checks on yours |
+| Later | `prepare` mode: a read-only Claude drafts something useful for each item |
 
 ---
 

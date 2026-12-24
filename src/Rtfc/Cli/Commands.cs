@@ -1300,7 +1300,7 @@ public static class Commands
                 }
 
             default:
-                ctx.Error.WriteLine("usage: rtfc account add <name> --type jira --url <https://site.atlassian.net> --login <email> | add <name> --type feed [--stream] | list | remove <name>");
+                ctx.Error.WriteLine("usage: rtfc account add <name> --type jira --url <https://site.atlassian.net> --login <email> | add <name> --type github [--url <https://github.com>] | add <name> --type feed [--stream] | list | remove <name>");
                 return 2;
         }
     }
@@ -1321,9 +1321,16 @@ public static class Commands
             return await AddFeedAccountAsync(ctx, name, stdin, line.Flag("stream")).ConfigureAwait(false);
         }
 
-        if (string.IsNullOrWhiteSpace(type) || string.IsNullOrWhiteSpace(url) || string.IsNullOrWhiteSpace(login))
+        // GitHub needs neither: github.com is the default, and the login is the token's own, which GitHub says.
+        var github = type == Core.Sources.GitHubAdapter.TypeName;
+        if (github)
         {
-            ctx.Error.WriteLine("usage: rtfc account add <name> --type jira --url <https://site.atlassian.net> --login <email>");
+            url ??= Core.Sources.GitHubAdapter.DefaultUrl;
+        }
+
+        if (string.IsNullOrWhiteSpace(type) || string.IsNullOrWhiteSpace(url) || (!github && string.IsNullOrWhiteSpace(login)))
+        {
+            ctx.Error.WriteLine("usage: rtfc account add <name> --type jira --url <https://site.atlassian.net> --login <email> | add <name> --type github [--url <https://github.com>]");
             return 2;
         }
 
@@ -1333,11 +1340,12 @@ public static class Commands
             Core.Sources.JiraCloudAdapter.TypeName => new Core.Sources.JiraCloudAdapter(http),
             Core.Sources.ConfluenceCloudAdapter.TypeName => new Core.Sources.ConfluenceCloudAdapter(http),
             Core.Sources.BitbucketCloudAdapter.TypeName => new Core.Sources.BitbucketCloudAdapter(http),
+            Core.Sources.GitHubAdapter.TypeName => new Core.Sources.GitHubAdapter(http),
             _ => null,
         };
         if (adapter is null)
         {
-            ctx.Error.WriteLine($"rtfc account: type \"{type}\" is not supported; jira, confluence, bitbucket and feed are.");
+            ctx.Error.WriteLine($"rtfc account: type \"{type}\" is not supported; jira, confluence, bitbucket, github and feed are.");
             return 2;
         }
 
@@ -1354,7 +1362,7 @@ public static class Commands
             return 1;
         }
 
-        ctx.Out.Write($"API token for {login} at {uri.Host} (hidden): ");
+        ctx.Out.Write(github ? $"Personal access token for {uri.Host} (hidden): " : $"API token for {login} at {uri.Host} (hidden): ");
         var token = ReadHidden();
         ctx.Out.WriteLine();
         if (string.IsNullOrWhiteSpace(token))
@@ -1367,12 +1375,23 @@ public static class Commands
         Core.Sources.SourceIdentity identity;
         try
         {
-            identity = await adapter.IdentifyAsync(new Core.Sources.SourceAccount(name, type, baseUrl, login, null, token), ctx.CancellationToken).ConfigureAwait(false);
+            identity = await adapter.IdentifyAsync(new Core.Sources.SourceAccount(name, type, baseUrl, login ?? "", null, token), ctx.CancellationToken).ConfigureAwait(false);
         }
         catch (Core.Sources.SourceException ex)
         {
             ctx.Error.WriteLine($"rtfc account: the token did not work: {ex.Message}");
             return 1;
+        }
+
+        if (github)
+        {
+            if (!string.IsNullOrWhiteSpace(login) && !string.Equals(login, identity.AccountId, StringComparison.OrdinalIgnoreCase))
+            {
+                ctx.Error.WriteLine($"rtfc account: the token belongs to {identity.AccountId}, not {login}.");
+                return 1;
+            }
+
+            login = identity.AccountId;
         }
 
         using var client = await ConnectAsync(ctx).ConfigureAwait(false);
@@ -1382,7 +1401,7 @@ public static class Commands
         }
 
         Core.Sources.AccountStore.SaveToken(ctx.Home, name, token);
-        var result = await client.AddAccountAsync(new AccountRequest(name, type, baseUrl, login, identity.AccountId), ctx.CancellationToken).ConfigureAwait(false);
+        var result = await client.AddAccountAsync(new AccountRequest(name, type, baseUrl, login ?? "", identity.AccountId), ctx.CancellationToken).ConfigureAwait(false);
         if (result.Status != ManagementStatus.Ok)
         {
             Core.Sources.AccountStore.DeleteToken(ctx.Home, name);

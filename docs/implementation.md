@@ -24,7 +24,7 @@ Companions: [`../AGENTS.md`](../AGENTS.md) holds the rules for working in this r
 | §7.5 untrusted content | `Mcp/Tools.Wrap`; `Node.AutoAnswer.UntrustedPrompt` |
 | §7.6 project-addressed messages | `Node.Projects.cs` (`RegisterProject`, `Route`); `ProjectName` in `Protocol/Frames.cs`; `Core/ProjectPaths.cs`; `Node.ListInbox(state, directory, allProjects)`; the reply project in `Node.Outgoing` and `sent.project_id` |
 | §10.2 session registration | `McpServer` (`CLAUDE_PROJECT_DIR`, registered once it holds a lease) → `POST /v1/projects` → `Node.RegisterProject` |
-| §10.1 polling, cursors, adapters | `Node.Sources.cs` (`PollDueAsync`, `Deliver`); `Core/Sources/SourceEvent.cs` (`ISourceAdapter`, `SourceEvent`, `SourceCursor`); `Core/Sources/JiraCloudAdapter.cs`, `ConfluenceCloudAdapter.cs`, `BitbucketCloudAdapter.cs`, `FeedAdapter.cs` (with `ProcessFeedRunner`); `source_cursors` via `Database.GetCursor`/`UpsertCursor` |
+| §10.1 polling, cursors, adapters | `Node.Sources.cs` (`PollDueAsync`, `Deliver`); `Core/Sources/SourceEvent.cs` (`ISourceAdapter`, `SourceEvent`, `SourceCursor`); `Core/Sources/JiraCloudAdapter.cs`, `ConfluenceCloudAdapter.cs`, `BitbucketCloudAdapter.cs`, `GitHubAdapter.cs`, `FeedAdapter.cs` (with `ProcessFeedRunner`); `source_cursors` via `Database.GetCursor`/`UpsertCursor` |
 | §10.2 subscriptions and approval | `Core/Sources/SubscriptionsFile.cs` (parse, hash, poll key); `Node.SyncSubscriptions`, `ApproveSources`, `ForgetProject`, `SourceViews`; `Commands.SourcesAsync`, `ProjectAsync` |
 | §10.3 coalescing | `Database.UpsertSourceItem` (merge under the lock, re-park on news); `Node.Deliver` |
 | §10.6 a failing source says so | `Node.Outages.cs` (`ReportOutages` at the end of `PollDueAsync`, `FailingSources` for `ProjectStatus.Failing`); the outage columns kept by `Database.UpsertCursor`, `SetOutageNoticed`; `Node.Notice(…, projectId, subscriptionId, about)`; the `⚠ rtfc: … failing` segment in `Commands.Statusline` |
@@ -371,6 +371,29 @@ to a session open in the item's project rather than to a designated session id, 
 source items are project-scoped and the daemon already knows which sessions are open where.
 rtfc still never writes to a source; the chosen action runs with the session's own tools.
 
+**GitHub reads pull requests over GraphQL, not the notifications feed (§10.1, roadmap 8e,
+2026-12-24).** The spec planned the user's notifications plus review requests. GitHub's
+documentation settled against it: the notifications endpoints "only support authentication
+using a personal access token (classic)", whose narrowest scope that reaches a private
+repository, `repo`, can also write to it, and a notification carries a reason (`comment`,
+`author`, `review_requested`), a title and a time, not who said what, so every one would
+need a second read to classify. GraphQL accepts a fine-grained token with read-only
+permissions and returns a pull request's timeline, reviews and their inline comments in
+one query, so the adapter reads each subscribed repository's recently updated pull requests
+instead, the way the Bitbucket adapter does, and reads every changed one rather than only
+those the user is part of: a point or two of a 5,000-point hour pays for the mentions
+Bitbucket has to miss. Three things the documentation says shape the rest. Fine-grained
+tokens "cannot call the Checks API", which is where GitHub Actions results live. Run against
+a real token, that means each check run in a pull request's `statusCheckRollup` comes back
+empty with an error while the rollup's state and the commit statuses come through, so a
+failure that cannot be named is reported as "checks failed on the newest commit", once per
+commit, and errors confined to that part (`mine` in the query) do not fail the poll. The
+rollup is read from the pull request, not its commit: the commit needs Contents.
+An organization that requires approval of fine-grained tokens lets an unapproved one read
+only public repositories, so GitHub answers `NOT_FOUND` for the private one, and the error
+text says so rather than "not found". And SAML single sign-on applies to classic tokens,
+which have to be authorized for the organization; the error text says where.
+
 ## The auto-answer run, exactly (§7.3)
 
 `ClaudeProcessRunner` runs, in the scope directory:
@@ -448,6 +471,10 @@ they were checked; versions are what they were checked against.
 | A feed command over SSH from this Windows machine, `ssh isos-dell pwsh -NoProfile -File …eed.ps1`, runs through `cmd /d /s /c` from the detached runner with stdin closed, exits 0 and prints a version 1 feed (`"items": []` while nothing is unread) that the adapter reads | `FeedLiveTests` with `RTFC_LIVE_FEED` set, and the same command by hand, counting only | 2026-11-23 |
 | A streaming feed over SSH from a detached daemon on this machine: `ssh -o BatchMode=yes -o ServerAliveInterval=30 isos-dell node D:/Tools/teamsfeed/stream.js` gave its first document about 3 s after the stream started and a heartbeat 30 s later, both read (`seen up to` moved by 30 s); the daemon's idle exit and `rtfc daemon stop` both left no `ssh` process behind | `FeedLiveTests` with `RTFC_LIVE_FEED_STREAM`, and a scratch daemon in a temporary `RTFC_HOME` with `alwaysOn` in its own config | 2026-11-23 |
 | `rtfc account add <name> --type feed` in a real pwsh terminal on Windows: with `IsTerminal` accepting the console's own reader, it prompts, runs the SSH feed command once (0 items) and stores it under `keys/accounts/`; the 0.14.0 binary refused the same terminal, as every `account add` had since 0.8.0 | the owner, running the fixed Debug build against their real home and the running 0.14.0 daemon | 2026-11-23 |
+| `rtfc account add <name> --type github` in a real pwsh terminal on Windows, from the Native AOT win-x64 build, with a fine-grained personal access token (Pull requests and Commit statuses read): it prompted with hidden input, `viewer { login name }` answered, and the token landed under `keys/accounts/` of a throwaway `RTFC_HOME` | The owner typed the token; the probe home was initialised with `--port 0` beside the real daemon | 2026-12-24 |
+| A fine-grained token on GraphQL: the list query, `search(type: ISSUE, query: "… is:pr is:open author:@me")`, timelines with reviews, inline comments, `MergedEvent` and `ClosedEvent` (a merge records both) all answer on the owner's private repositories. `PullRequest.commits { commit }` is refused per node, `FORBIDDEN` "Resource not accessible by personal access token", without Contents; `PullRequest.statusCheckRollup` answers with its `state` and its `StatusContext` entries, while every `CheckRun` entry is `null` with that same error, so GitHub Actions results show only in the rollup's state. A repository outside the token answers `NOT_FOUND` at `repository` | `GitHubAdapter` and raw queries with the owner's probe token, printing shapes and counts only | 2026-12-24 |
+| Bots on GraphQL: `__typename` `Bot` with the login bare (`dotnet-policy-service`, `copilot-pull-request-reviewer`, `azure-pipelines`, `dotnet-maestro`), on comments, reviews and as the actor of review requests. In review threads of three or more comments, every later reply's `replyTo` is the thread's first comment (29 of 29 across kubernetes/kubernetes and rust-lang/rust), never the comment before it | Raw queries on public repositories with the probe token | 2026-12-24 |
+| A poll of kubernetes/kubernetes and rust-lang/rust an hour back through `GitHubAdapter`: a few seconds for both, a handful of points; rust gave `opened` and a `ReadyForReviewEvent` for a draft opened and readied a minute apart, which led to folding the second into the first | The probe script in the scratchpad | 2026-12-24 |
 
 ## Schema history
 
@@ -481,7 +508,17 @@ block per version.
 - **Two projects with the same folder name are ambiguous**, and messages for that name
   land in the shared inbox. `rtfc project forget` removes a project, its subscriptions and
   its source items.
-- **Sources are the three Atlassian Cloud products.** Confluence brings comments and not
+- **GitHub** reads one repository per subscription and pull requests only; issues share
+  the entity key's numbering and can follow. Each changed pull request's newest 30 timeline
+  items are read, so more than 30 news-worthy items on one request between two polls (a
+  week's catch-up, say) loses the oldest. A reply counts as `reply_to_me` when it is in a
+  review thread you started or wrote in; GitHub has no threads in a pull request's
+  conversation, so an answer there reaches you only if it names you. A review request to a
+  team counts only for the teams the subscription lists in `teams`, because reading your
+  team memberships would need an organization permission. A machine account that posts
+  like a bot but is a user has to be listed in `ignore`. GitHub Enterprise Server and
+  `ghe.com` hosts are derived from `--url` and were not tried.
+- **Sources are the three Atlassian Cloud products and GitHub.** Confluence brings comments and not
   page edits (a page that mentions you would re-notify on every edit), and reads at most
   two hundred watched pages per poll. Bitbucket is one repository per subscription and
   reads each involved pull request's activity on every poll in which the request changed.

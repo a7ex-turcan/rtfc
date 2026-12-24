@@ -55,7 +55,7 @@ public sealed partial class Node : IAsyncDisposable
         _sessions = sessions;
         _sourceSettings = options.Sources ?? SourceSettings.Default;
         _pushSettings = options.SessionPushes ?? SessionPushSettings.Default;
-        _adapters = (adapters ?? [new Sources.JiraCloudAdapter(SourceHttp), new Sources.ConfluenceCloudAdapter(SourceHttp), new Sources.BitbucketCloudAdapter(SourceHttp), new Sources.FeedAdapter(new Sources.ProcessFeedRunner())])
+        _adapters = (adapters ?? [new Sources.JiraCloudAdapter(SourceHttp), new Sources.ConfluenceCloudAdapter(SourceHttp), new Sources.BitbucketCloudAdapter(SourceHttp), new Sources.GitHubAdapter(SourceHttp), new Sources.FeedAdapter(new Sources.ProcessFeedRunner())])
             .ToDictionary(a => a.Type, StringComparer.Ordinal);
         _hintHosts = options.HintHosts;
 

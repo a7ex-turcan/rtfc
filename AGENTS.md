@@ -39,14 +39,15 @@ every tool until the user accepts the message. Phase 3 too: a device's hints tri
 `rtfc hints`, and hints in every hello (§8.3, §8.4). `scripts/e2e.sh` runs the whole story on
 one machine with two daemons and a fake `claude`.
 
-Phase 8 as well: sources (§10) for the three Atlassian Cloud products. `rtfc account add`
+Phase 8 as well: sources (§10) for the three Atlassian Cloud products and GitHub. `rtfc account add`
 (hidden token input, a private file under `keys/accounts/`), `<project>/.claude/rtfc.local.json`
 mirrored into `subscriptions` and gated by `rtfc sources approve`, the poller in
 `Node.Sources.cs` with cursors and one coalesced item per entity, the `sources` tool,
 `rtfc project forget`, and 🎫 📄 🔀 in the status line. The adapters,
 `Core/Sources/JiraCloudAdapter.cs`, `ConfluenceCloudAdapter.cs` and `BitbucketCloudAdapter.cs`,
 were probed against the owner's real site and workspace before they were written, and have
-opt-in live tests. A generic feed (`Core/Sources/FeedAdapter.cs`, 💬) runs a command the user
+opt-in live tests. `GitHubAdapter.cs` reads each repository's pull requests over GraphQL,
+because the notifications endpoints take only a classic token (§10.1). A generic feed (`Core/Sources/FeedAdapter.cs`, 💬) runs a command the user
 typed into `rtfc account add <name> --type feed` and reads its JSON; the command is the
 account's secret and never comes from `rtfc.local.json`, which anything that can write to the
 project can edit. With `--stream` the command keeps running and each line it prints is read
@@ -70,7 +71,7 @@ turn it on for the user's real home unless they ask.
 Not there yet, by design: fingerprint words (hex groups for now); session reuse between
 live sends (the outbox pump does reuse one per device); a proper detach on Windows
 (`daemon run` calls `setsid` on Unix only); a file watcher for `rtfc.local.json` (it is
-re-read every tick). Next is **Phase 5**, multi-device; GitHub and `prepare` mode later.
+re-read every tick). Next is **Phase 5**, multi-device; `prepare` mode later.
 
 Early phases defer features, never guards. Mutual TLS, the untrusted wrapping, size caps
 and the CLI-only management boundary all shipped in Phase 1. Update this section when a

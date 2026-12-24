@@ -20,7 +20,25 @@ below as its notes. GitHub Releases only: rtfc is not on NuGet, by decision.
 
 ## [Unreleased]
 
-Nothing yet. Next is Phase 5, one person on several devices.
+### Added
+
+- GitHub as a source (roadmap 8e). `rtfc account add <name> --type github` takes a
+  fine-grained personal access token with read-only Pull requests and Commit statuses, and
+  needs no `--url` or `--login`: the login is the token's own. A subscription names one
+  repository, `{ "account": "gh-work", "type": "github", "repo": "acme/payments-api" }`, and
+  brings review requests (also one made later, and a re-request), and on your own pull
+  requests other people's comments and reviews, approvals, requested changes, merges,
+  closes without a merge and failed checks on the newest commit. On any pull request in the
+  repository, even one you have no part in, it also brings comments that name you and
+  replies in a review thread you started or wrote in. `opened` brings every pull request
+  someone else opens, drafts said to be drafts, and a draft marked ready. A review with
+  several inline comments is one event, and a check that fails again on the same commit is
+  not news twice. A fine-grained token is not shown GitHub Actions' check runs, so their
+  failure arrives as "Checks failed on the newest commit" without the job's name. Your own actions and anything a bot writes never count; `ignore` lists
+  accounts that post like bots but are people to GitHub, and `teams` lists the teams whose
+  review requests are yours. One item per pull request, shown as `🔀 N`.
+- A GitHub token that cannot see the repository, needs single sign-on authorization or
+  lacks a permission says which of those it is and what to do, rather than "not found".
 
 ## [0.17.0] - 2026-12-23
 
