@@ -830,18 +830,32 @@ public static class Commands
             switch (StringProperty(root, "hook_event_name"))
             {
                 case "UserPromptSubmit":
-                    // Every prompt, typed or pushed, starts or joins a turn: pushes wait until it is over (spec §7.3).
-                    SessionActivity.MarkBusy(ctx.Home, session);
-                    if (PushedMessage(StringProperty(root, "prompt")) is { } pushed)
                     {
-                        SessionGates.Write(ctx.Home, session, new SessionGate(pushed.Id, pushed.From, GateState.Pending, pushed.Kind));
-                        await NoteShownAsync(ctx, session, pushed.Id).ConfigureAwait(false);
+                        // Every prompt, typed or pushed, starts or joins a turn: pushes wait until it is over (spec §7.3).
+                        var prompted = PushedMessage(StringProperty(root, "prompt"));
+                        var open = prompted is not null && SessionActivity.InTurn(ctx.Home, session) ? SessionGates.Read(ctx.Home, session) : null;
+                        SessionActivity.MarkBusy(ctx.Home, session);
+                        if (prompted is { } pushed)
+                        {
+                            // A second item in a turn still going: which item an answer is about can no longer be told, so the gate
+                            // reports none and shuts again until the user accepts what is in front of them now (spec §10.4).
+                            var gate = open is not null && (open.Mixed || open.Id != pushed.Id)
+                                ? new SessionGate("", "", GateState.Pending, open.Kind == InboxKind.Source || pushed.Kind == InboxKind.Source ? InboxKind.Source : InboxKind.Person, Mixed: true)
+                                : new SessionGate(pushed.Id, pushed.From, GateState.Pending, pushed.Kind);
+                            SessionGates.Write(ctx.Home, session, gate);
+                            await NoteShownAsync(ctx, session, pushed.Id).ConfigureAwait(false);
+                        }
+
+                        break;
                     }
 
-                    break;
-
                 case "PreToolUse":
-                    if (SessionGates.Read(ctx.Home, session) is { State: not GateState.Accepted } gate && StringProperty(root, "tool_name") != "AskUserQuestion")
+                    if (StringProperty(root, "tool_name") == "AskUserQuestion")
+                    {
+                        // The user may take hours to answer, and nothing renews the busy mark meanwhile (spec §7.3).
+                        SessionActivity.MarkAsking(ctx.Home, session);
+                    }
+                    else if (SessionGates.Read(ctx.Home, session) is { State: not GateState.Accepted } gate)
                     {
                         ctx.Out.WriteLine(Deny(gate));
                     }
@@ -849,6 +863,11 @@ public static class Commands
                     break;
 
                 case "PostToolUse":
+                    if (StringProperty(root, "tool_name") == "AskUserQuestion")
+                    {
+                        SessionActivity.MarkBusy(ctx.Home, session);
+                    }
+
                     if (StringProperty(root, "tool_name") == "AskUserQuestion" && SessionGates.Read(ctx.Home, session) is { } asked)
                     {
                         var answer = Decision(root, asked.Kind);
@@ -968,14 +987,18 @@ public static class Commands
     /// <summary>The PreToolUse denial: the documented form, and the older decision/reason pair that some builds still read.</summary>
     private static string Deny(SessionGate gate)
     {
-        var what = gate.Kind == InboxKind.Source ? $"the {gate.From} item" : $"{gate.From}'s message";
-        var reason = gate.State == GateState.Declined
-            ? $"rtfc: the user declined {what}, so tools stay blocked until this turn ends. Tell the user and stop."
-            : gate.Kind == InboxKind.Source
-                ? $"rtfc: {what} has not been accepted by the user, so every tool but AskUserQuestion is blocked. Give the user the gist and ask them "
-                    + "with AskUserQuestion which action to take, with \"Later\" and \"Nothing to do\" as options; when they pick an action, ask \"Accept\" or \"Decline\" for it."
-                : $"rtfc: {what} has not been accepted by the user, so every tool but AskUserQuestion is blocked. "
-                    + "Give the user the gist and ask them with AskUserQuestion, options \"Accept\" and \"Decline\".";
+        var what = gate.Mixed ? "what rtfc pushed into this turn" : gate.Kind == InboxKind.Source ? $"the {gate.From} item" : $"{gate.From}'s message";
+        var reason = gate switch
+        {
+            { State: GateState.Declined } => $"rtfc: the user declined {what}, so tools stay blocked until this turn ends. Tell the user and stop.",
+            { Mixed: true } => "rtfc: another rtfc item arrived while this turn was still going, so every tool but AskUserQuestion is blocked again. Give the user "
+                + "the gist of what arrived and ask them with AskUserQuestion, options \"Accept\" and \"Decline\". rtfc records no answer from this turn for either "
+                + "item; both stay in the inbox, and inbox_dismiss dismisses one by its id once the user says so.",
+            { Kind: InboxKind.Source } => $"rtfc: {what} has not been accepted by the user, so every tool but AskUserQuestion is blocked. Give the user the gist and ask "
+                + "them with AskUserQuestion which action to take, with \"Later\" and \"Nothing to do\" as options; when they pick an action, ask \"Accept\" or \"Decline\" for it.",
+            _ => $"rtfc: {what} has not been accepted by the user, so every tool but AskUserQuestion is blocked. "
+                + "Give the user the gist and ask them with AskUserQuestion, options \"Accept\" and \"Decline\".",
+        };
         return new JsonObject
         {
             ["decision"] = "block",
@@ -1005,7 +1028,7 @@ public static class Commands
 
     private static async Task NoteDecisionAsync(CommandContext ctx, SessionGate gate, string outcome)
     {
-        if (gate.Id.Length == 0)
+        if (gate.Id.Length == 0 || gate.Mixed)
         {
             return;
         }

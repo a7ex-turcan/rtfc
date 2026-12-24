@@ -18,6 +18,9 @@ public class HookTests
     private const string ItemId = "01M3RG8H9BEDNFW1NYTN067AHD";
     private const string PushedItem = "<channel source=\"plugin:rtfc:rtfc\" rtfc_id=\"" + ItemId + "\" from=\"jira\" rtfc_kind=\"source\">\nrtfc: a source item for the user's project payments-api: jira PAY-1. ...\n</channel>";
 
+    private const string OtherItemId = "01M3RGB2Q7X4Z9KDN5WMT8VCJE";
+    private const string PushedOtherItem = "<channel source=\"plugin:rtfc:rtfc\" rtfc_id=\"" + OtherItemId + "\" from=\"github\" rtfc_kind=\"source\">\nrtfc: a source item for the user's project payments-api: github payments-api#42. ...\n</channel>";
+
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     private static (int Code, string Output) Hook(TempHome temp, string stdin)
@@ -247,6 +250,94 @@ public class HookTests
         Hook(temp, Answered("Keep", "Dismiss", "Keep"));
         Assert.Equal(GateState.Accepted, SessionGates.Read(temp.Home, Session)!.State);
         Assert.Equal((0, ""), Hook(temp, PreTool("mcp__plugin_rtfc_rtfc__inbox_dismiss")));
+    }
+
+    [Fact]
+    public void A_second_item_in_a_turn_still_going_shuts_the_gate_again_and_no_answer_names_either_item()
+    {
+        using var temp = new TempHome();
+        Hook(temp, Prompt(PushedItem));
+        Hook(temp, PreTool("AskUserQuestion"));
+
+        // The second arrives while the first one's question waits, and Claude Code hands it over with the answer.
+        Hook(temp, Prompt(PushedOtherItem));
+        var gate = SessionGates.Read(temp.Home, Session)!;
+        Assert.Equal(("", GateState.Pending, true), (gate.Id, gate.State, gate.Mixed));
+        Hook(temp, Answered("Comment on the ticket", "Comment on the ticket", "Later", "Nothing to do"));
+        Assert.Contains("another rtfc item arrived while this turn was still going", Denial(Hook(temp, PreTool("Bash")).Output));
+
+        // An Accept asked after it arrived opens the gate; the answers after it are recorded for neither item.
+        Hook(temp, Answered("Accept", "Accept", "Decline"));
+        Assert.Equal((0, ""), Hook(temp, PreTool("Bash")));
+        Hook(temp, Answered("Dismiss", "Dismiss", "Keep"));
+        Hook(temp, Answered("Later", "Reply on the pull request", "Later", "Nothing to do"));
+        gate = SessionGates.Read(temp.Home, Session)!;
+        Assert.Equal(("", GateState.Accepted, true), (gate.Id, gate.State, gate.Mixed));
+
+        // A third shuts it again and stays mixed.
+        Hook(temp, Prompt(PushedItem));
+        gate = SessionGates.Read(temp.Home, Session)!;
+        Assert.Equal(("", GateState.Pending, true), (gate.Id, gate.State, gate.Mixed));
+
+        // The turn ending clears it, and the next item has a gate of its own again.
+        Hook(temp, Event("Stop"));
+        Hook(temp, Prompt(PushedOtherItem));
+        gate = SessionGates.Read(temp.Home, Session)!;
+        Assert.Equal((OtherItemId, GateState.Pending, false), (gate.Id, gate.State, gate.Mixed));
+    }
+
+    [Fact]
+    public void An_item_after_an_accepted_one_shuts_the_gate_but_one_after_an_interrupted_turn_starts_afresh()
+    {
+        using var temp = new TempHome();
+        Hook(temp, Prompt(PushedItem));
+        Hook(temp, Answered("Comment on the ticket", "Comment on the ticket", "Later", "Nothing to do"));
+        Hook(temp, Answered("Accept", "Accept", "Decline"));
+        Assert.Equal((0, ""), Hook(temp, PreTool("Bash")));
+        Hook(temp, Prompt(PushedOtherItem));
+        Assert.Contains("another rtfc item arrived", Denial(Hook(temp, PreTool("Bash")).Output));
+
+        // An interrupted turn has no Stop; once Claude Code says it waits for input, the next item is a turn of its own.
+        var idle = Event("Notification");
+        idle["notification_type"] = "idle_prompt";
+        Hook(temp, idle);
+        Hook(temp, Prompt(PushedItem));
+        var gate = SessionGates.Read(temp.Home, Session)!;
+        Assert.Equal((ItemId, GateState.Pending, false), (gate.Id, gate.State, gate.Mixed));
+
+        // The same item pushed again in its own turn is still that item.
+        Hook(temp, Prompt(PushedItem));
+        Assert.Equal((ItemId, false), (SessionGates.Read(temp.Home, Session)!.Id, SessionGates.Read(temp.Home, Session)!.Mixed));
+    }
+
+    [Fact]
+    public void A_question_keeps_the_session_busy_for_a_day_and_its_answer_goes_back_to_an_ordinary_mark()
+    {
+        using var temp = new TempHome();
+        bool BusyIn(TimeSpan later) => SessionActivity.IsBusy(temp.Home, Session, DateTimeOffset.UtcNow + later);
+        var pastStale = SessionActivity.Stale + TimeSpan.FromMinutes(1);
+
+        Hook(temp, Prompt(PushedItem));
+        Assert.False(BusyIn(pastStale));
+
+        // A question left open overnight once let a second item into its turn: it now holds the session for a day.
+        Assert.Equal((0, ""), Hook(temp, PreTool("AskUserQuestion")));
+        Assert.True(BusyIn(TimeSpan.FromHours(6)));
+        Assert.False(BusyIn(SessionActivity.AskingStale + TimeSpan.FromMinutes(1)));
+
+        Hook(temp, Answered("Later", "Reply on the ticket", "Later", "Nothing to do"));
+        Assert.True(BusyIn(TimeSpan.Zero));
+        Assert.False(BusyIn(pastStale));
+
+        // A question in a turn nobody pushed counts the same, and the idle notice after an interrupted one clears it.
+        Hook(temp, Event("Stop"));
+        Hook(temp, Prompt("please refactor the parser"));
+        Hook(temp, PreTool("AskUserQuestion"));
+        Assert.True(BusyIn(TimeSpan.FromHours(6)));
+        var idle = Event("Notification");
+        idle["notification_type"] = "idle_prompt";
+        Hook(temp, idle);
+        Assert.False(BusyIn(TimeSpan.Zero));
     }
 
     [Fact]

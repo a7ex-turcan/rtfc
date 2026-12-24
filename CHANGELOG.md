@@ -27,6 +27,12 @@ below as its notes. GitHub Releases only: rtfc is not on NuGet, by decision.
   the name of any team asked to review, which needs `read:org`. It asks for that only when
   the subscription lists `teams` now, and if the token lacks `read:org` then, the error says
   to add it or take `teams` out.
+- A question Claude asked about a pushed item, left open for more than three hours, let
+  the next item into the same turn, and your answers about the first were recorded for the
+  second: a "Dismiss" dismissed the wrong item, and its own "Later" was ignored. A session
+  with a question open now counts as busy for up to a day. If two items still meet in one
+  turn, tools are blocked again until you accept, and no answer in that turn dismisses or
+  keeps either item, so both stay in the inbox.
 
 ## [0.18.0] - 2026-12-24
 

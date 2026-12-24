@@ -28,9 +28,10 @@ public static class GateOutcome
 /// <summary>
 /// A contact's message or a source item pushed into one Claude Code session, and what the user has said about it so far (spec
 /// §7.3, §10.4). <c>Asked</c> is set once Claude asked a source item's action question, so a turn that ends without asking is
-/// known to have found nothing to do.
+/// known to have found nothing to do. <c>Mixed</c> means a second item arrived while the turn was still going: an answer can no
+/// longer be told apart by item, so none is reported for either (the id is empty), and the gate shuts again until an Accept.
 /// </summary>
-public sealed record SessionGate(string Id, string From, string State, string Kind = "person", bool Asked = false);
+public sealed record SessionGate(string Id, string From, string State, string Kind = "person", bool Asked = false, bool Mixed = false);
 
 /// <summary>
 /// The accept gate's state, one small file per session under <c>gates/</c>. The plugin's hook reads it on every tool call of

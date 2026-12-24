@@ -522,8 +522,11 @@ dismissed for you with a note saying why. A dismissed item stays in `rtfc inbox 
 comes back if anything new happens to it.
 
 Items only go in while the session is idle. If Claude is in the middle of a turn, working
-or waiting on a question of its own, the item waits until that turn is over, and its note
-in the inbox says so. Several items that arrive together go in one turn after another. An
+or waiting on a question of its own (for up to a day), the item waits until that turn is
+over, and its note in the inbox says so. Should one get into a turn that is still going
+anyway, rtfc can no longer tell which item your answers are about: tools are blocked again
+until you accept, and no answer in that turn dismisses or keeps either item, so both stay
+in the inbox. Several items that arrive together go in one turn after another. An
 item that arrives while no session is open in the project waits in the inbox, and the
 session that opens next is offered it, oldest first, from the last week, starting about 15
 seconds after it opens. So is an item with new events no session was shown yet. The same goes for a contact's message for your designated session.

@@ -32,7 +32,7 @@ Companions: [`../AGENTS.md`](../AGENTS.md) holds the rules for working in this r
 | §3.1 one daemon per home | `Daemon/DaemonLock.cs` (`rtfcd.lock`, `rtfcd.pid`); `DaemonHost.RunAsync` (lock, `SocketPathProblem`, `Refuse`, `WriteLog`) and the socket watchdog in its loop; `DaemonLauncher.StopAsync(client, pid, …)` and `Diagnose` |
 | §3.1 always on | `Daemon/LoginItems.cs` (the Windows Run value, the LaunchAgent, the systemd unit); `Commands.AlwaysOnAsync`; `DaemonHost.IdleExit`; the `run` guard in `Commands.DaemonAsync`; `DaemonLauncher.IsOlder` and `StopAsync` in `EnsureAsync` |
 | §7.3, §10.4 offered when a session opens | `Node.OfferWaiting` (from `RegisterProject(directory, session)`), `Database.ListNeverPushed` and `UncountAttempt`, `SessionPushSettings.OpenGrace` |
-| §7.3, §10.4 only into an idle session | `Core/SessionActivity.cs` (the busy marks); the hook's `UserPromptSubmit`, `Stop`, `StopFailure`, `SessionStart`, `SessionEnd` and `Notification` cases; `Node.SessionPushes.cs` (`PushOrHold`, `FlushHeldPushes`, the loop, `DropHeldPushes`) |
+| §7.3, §10.4 only into an idle session | `Core/SessionActivity.cs` (the busy marks, `MarkAsking`, `InTurn`); the hook's `UserPromptSubmit`, `PreToolUse` and `PostToolUse` of `AskUserQuestion`, `Stop`, `StopFailure`, `SessionStart`, `SessionEnd` and `Notification` cases; the mixed gate (`SessionGate.Mixed`); `Node.SessionPushes.cs` (`PushOrHold`, `FlushHeldPushes`, the loop, `DropHeldPushes`) |
 | §7.3, §10.4 a push waits to be seen | `Node.PushShown`, `CheckPushesShown` and `SessionRestarted` in `Node.SessionPushes.cs`; the hook's `NoteShownAsync`; `ProjectStatus.PushesNotShown` |
 | §10.4 session mode for items | `Node.PushSourceItem`, `SourceSessionPrompt`; the hourly cap, which counts items, and the release of what it held back in `Node.SourceCaps.cs` (`OverSourceCap`, `ReleaseHeldBack` at the end of `PollDueAsync`, `HeldBackSources` for `ProjectStatus.HeldBack`); one waiting push per item (`PushOutcome.Merged`, `HeldPush.Refresh`); the open-session registry filled by `Node.RegisterProject(directory, session)` from `POST /v1/projects` and emptied when the lease ends; `SessionEvent.Kind` → the `rtfc_kind` meta of the channel event; the hook's source gate in `Commands.HookAsync` (`Asked`; "Later", "Nothing to do", and "Dismiss"/"Keep" after an accepted action; the `Stop` outcome) → `GateOutcome` → `Node.RecordGateDecision(id, outcome)` |
 | §8 transport and session | `Net/ITransport.cs`, `TcpTransport.cs` (hints raced in `ConnectAsync`), `PeerSession.cs`, `EndpointHint.cs`; hints: `HintHosts` in `Daemon/DaemonHost.cs` (and `DaemonHost.RefreshHints` every 30 s), `Commands.HintsAsync`, `Node.SetHintHosts`, `LearnHints` and `RecordTold`, `Node.Announce.cs`, the `hello`'s `Hints` |
@@ -330,6 +330,22 @@ and sends one per idle turn, counting a few seconds after each push as busy so t
 prompt can register. The docs do not say whether `Stop` fires after an interrupt, so the idle
 notification covers that case, and a mark older than three hours is ignored. The gate is
 unchanged: an item that does arrive is still held behind it.
+
+**An open question keeps the session busy, and a second item in one turn is no one's (§7.3,
+§10.4, 2026-12-24).** The three hours were meant for a session killed mid-turn, and they
+also ran out on a question the user left open overnight: nothing renews the mark while
+Claude waits for an answer, so the daemon pushed a second item three hours in, Claude Code
+handed it over with the answer, and the hook, with one gate per session, put the second
+item's id on the gate. The user's Accept and Dismiss for the first item were recorded for
+the second, which was dismissed unread, and its own "Later" went unheard because the gate
+was already accepted. Reported by the platform-service-v2 session from its transcript. The
+hook now marks the session as asking from a question's `PreToolUse` to its `PostToolUse`,
+a mark that holds for a day, and a pushed prompt that finds the mark of a turn not seen to
+end, with a gate for another item, makes the gate mixed: no item id, so no answer is
+reported for either, and shut again until an Accept asked after the second item arrived.
+Marks are pruned after a week rather than three hours, so the hook can still tell. Telling
+answers apart by item would need the item named in the question, which is Claude's text
+and may follow what an item says, so the hook does not try.
 
 **The hourly cap counts items, and what it holds back goes on (§10.4).** The cap began as
 20 pushes per subscription per hour, counted per push. A streaming Teams feed in session

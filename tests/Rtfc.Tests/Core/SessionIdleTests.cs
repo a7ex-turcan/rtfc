@@ -277,8 +277,10 @@ public class SessionIdleTests : IAsyncLifetime
         Assert.False(SessionActivity.IsBusy(_alex.Home, Session, DateTimeOffset.UtcNow + SessionActivity.Stale + TimeSpan.FromMinutes(1)));
         Assert.False(SessionActivity.IsBusy(_alex.Home, "../escape", DateTimeOffset.UtcNow));
 
-        Assert.Equal(0, SessionActivity.Prune(_alex.Home, DateTimeOffset.UtcNow));
-        Assert.Equal(1, SessionActivity.Prune(_alex.Home, DateTimeOffset.UtcNow + SessionActivity.Stale));
+        // A stale mark stays a while longer, so the hook can still tell that a prompt joins a turn that never ended.
+        Assert.Equal(0, SessionActivity.Prune(_alex.Home, DateTimeOffset.UtcNow + SessionActivity.Stale));
+        Assert.True(SessionActivity.InTurn(_alex.Home, Session));
+        Assert.Equal(1, SessionActivity.Prune(_alex.Home, DateTimeOffset.UtcNow + SessionActivity.Forgotten));
         Assert.False(SessionActivity.IsBusy(_alex.Home, Session, DateTimeOffset.UtcNow));
     }
 
