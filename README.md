@@ -427,7 +427,9 @@ commit" without its name; commit statuses, which other CI services post, are nam
 own actions and anything a bot writes never count. An
 account that posts like a bot but is a person to GitHub goes in
 `"ignore": ["ci-user"]`, and a review request to a team you are on counts once the team is
-in `"teams": ["platform"]`. One item per pull request, shown as `🔀 N`.
+in `"teams": ["platform"]`. One item per pull request, shown as `🔀 N`. A classic token
+works as well with the `repo` scope, though `repo` can also write; a subscription that lists
+`teams` then needs `read:org` too, and says so if it is missing.
 
 To also hear about every pull request a teammate opens in the repository, reviewers or not,
 on Bitbucket or GitHub,

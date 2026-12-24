@@ -20,7 +20,13 @@ below as its notes. GitHub Releases only: rtfc is not on NuGet, by decision.
 
 ## [Unreleased]
 
-Nothing yet. Next is Phase 5, one person on several devices.
+### Fixed
+
+- A GitHub subscription with a classic token that has only the `repo` scope failed every
+  poll with "Your token has not been granted the required scopes", because rtfc asked for
+  the name of any team asked to review, which needs `read:org`. It asks for that only when
+  the subscription lists `teams` now, and if the token lacks `read:org` then, the error says
+  to add it or take `teams` out.
 
 ## [0.18.0] - 2026-12-24
 

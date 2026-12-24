@@ -85,7 +85,7 @@ public sealed class GitHubAdapter(HttpClient http) : ISourceAdapter
                 databaseId state submittedAt createdAt body author { __typename login }
                 comments(first: 20) { totalCount nodes { databaseId body author { __typename login } replyTo { author { login } } } }
               }
-              ... on ReviewRequestedEvent { id createdAt actor { __typename login } requestedReviewer { __typename ... on User { login } ... on Team { slug } } }
+              ... on ReviewRequestedEvent { id createdAt actor { __typename login } requestedReviewer { __typename ... on User { login } TEAM_FIELDS } }
               ... on MergedEvent { id createdAt actor { __typename login } }
               ... on ClosedEvent { id createdAt actor { __typename login } }
               ... on ReadyForReviewEvent { id createdAt actor { __typename login } }
@@ -93,6 +93,14 @@ public sealed class GitHubAdapter(HttpClient http) : ISourceAdapter
           }
         }
         """;
+
+    /// <summary>
+    /// The details fragment for one subscription. A team's slug is asked for only when the subscription lists teams: a classic
+    /// token needs <c>read:org</c> for any field of a team, and GitHub refuses the whole query over it, not just the field.
+    /// </summary>
+    private static string Details(Target target) => DetailsFragment
+        .Replace("ITEM_TYPES", ItemTypes, StringComparison.Ordinal)
+        .Replace("TEAM_FIELDS", target.Teams.Count > 0 ? "... on Team { slug }" : "", StringComparison.Ordinal);
 
     private const string ThreadsFragment = """
         fragment Threads on PullRequest {
@@ -188,7 +196,7 @@ public sealed class GitHubAdapter(HttpClient http) : ISourceAdapter
         foreach (var chunk in changed.Chunk(PullRequestsPerQuery))
         {
             var numbers = chunk.Select(pr => pr["number"]?.GetValue<int>() ?? 0).Where(n => n > 0).ToArray();
-            var read = await ReadPullRequestsAsync(account, target, numbers, "Details", DetailsFragment.Replace("ITEM_TYPES", ItemTypes, StringComparison.Ordinal), now, cancellationToken).ConfigureAwait(false);
+            var read = await ReadPullRequestsAsync(account, target, numbers, "Details", Details(target), now, cancellationToken).ConfigureAwait(false);
             foreach (var (number, node) in read)
             {
                 details[number] = node;
@@ -708,6 +716,11 @@ public sealed class GitHubAdapter(HttpClient http) : ISourceAdapter
                     throw Refused(account, target, text);
                 }
 
+                if (type == "INSUFFICIENT_SCOPES" || text.Contains("not been granted the required scopes", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw Unscoped(account, target, text);
+                }
+
                 throw new SourceException($"GitHub answered with an error: {OneLine(text)}");
             }
 
@@ -722,6 +735,15 @@ public sealed class GitHubAdapter(HttpClient http) : ISourceAdapter
             ? $" {owner} uses SAML single sign-on: on GitHub, under Settings, Developer settings, Personal access tokens, choose Configure SSO next to the token and authorize it for {owner}."
             : " A fine-grained token needs read-only access to Metadata, Pull requests and Commit statuses on the repository; an organization can also forbid personal access tokens, or a lifetime over its limit.";
         return new SourceException($"GitHub refused the token for {account.Name}: {OneLine(message)}.{hint}", permanent: true);
+    }
+
+    /// <summary>A classic token without a scope the query needs; GitHub then refuses the whole query, so nothing comes through.</summary>
+    private static SourceException Unscoped(SourceAccount account, Target? target, string message)
+    {
+        var hint = target?.Teams.Count > 0
+            ? " The subscription lists `teams`, and a classic token needs `read:org` to say which team a review was asked of: add read:org to the token on GitHub (Settings, Developer settings, Personal access tokens, Tokens (classic)), or take `teams` out of the subscription."
+            : " Add the scope GitHub names to the token on GitHub (Settings, Developer settings, Personal access tokens, Tokens (classic)), or use a fine-grained token with read-only Pull requests and Commit statuses.";
+        return new SourceException($"GitHub refused a query for {account.Name}: {OneLine(message)}.{hint}", permanent: true);
     }
 
     /// <summary>A primary or secondary rate limit, by status and headers: how long to wait, or null when it is not one.</summary>

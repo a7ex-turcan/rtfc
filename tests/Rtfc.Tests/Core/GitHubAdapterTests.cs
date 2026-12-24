@@ -294,6 +294,26 @@ public partial class GitHubAdapterTests
     }
 
     [Fact]
+    public async Task A_classic_token_with_only_repo_polls_unless_the_subscription_lists_teams()
+    {
+        var github = new FakeGitHub { RepoScopeOnly = true };
+        github.PullRequests.Add(Pr(43, "Timeouts", "dan", created: -300, updated: 20));
+        github.Details[43] = Timeline(ReviewRequest("RR1", "dan", 2, user: Me), ReviewRequest("RR2", "dan", 3, team: "platform"));
+        var adapter = new GitHubAdapter(new HttpClient(github));
+
+        var result = await adapter.PollAsync(Account, Selector(), new SourceCursor(Since, []), Now, Ct);
+
+        Assert.Equal("dan asked you to review it", Assert.Single(result.Events).Summary);
+        Assert.DoesNotContain(github.Queries, q => q.Contains("on Team", StringComparison.Ordinal));
+
+        var ex = await Assert.ThrowsAsync<SourceException>(() => adapter.PollAsync(Account, Selector(teams: ["platform"]), new SourceCursor(Since, []), Now, Ct));
+        Assert.True(ex.Permanent);
+        Assert.Contains("The 'slug' field requires one of the following scopes", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("needs `read:org` to say which team", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("or take `teams` out of the subscription", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Identify_answers_with_the_tokens_login_and_name()
     {
         var github = new FakeGitHub();
@@ -483,6 +503,9 @@ public partial class GitHubAdapterTests
         public (string Type, string Message)? Error { get; init; }
         public (string Type, string Message)? MineError { get; init; }
         public (string Type, string Message)? DetailsError { get; init; }
+
+        /// <summary>A classic token with only <c>repo</c>: GitHub refuses a whole query that asks for a team's field, with no data.</summary>
+        public bool RepoScopeOnly { get; init; }
         public HttpStatusCode? Status { get; init; }
         public string? Body { get; init; }
         public int? RetryAfterSeconds { get; init; }
@@ -512,7 +535,17 @@ public partial class GitHubAdapterTests
             }
 
             var response = new JsonObject();
-            if (Error is { } error)
+            if (RepoScopeOnly && query.Contains("on Team", StringComparison.Ordinal))
+            {
+                response["errors"] = new JsonArray(new JsonObject
+                {
+                    ["type"] = "INSUFFICIENT_SCOPES",
+                    ["locations"] = new JsonArray(new JsonObject { ["line"] = 12, ["column"] = 120 }),
+                    ["message"] = "Your token has not been granted the required scopes to execute this query. The 'slug' field requires one of the following scopes: "
+                        + "['read:org', 'read:discussion'], but your token has only been granted the: ['repo'] scopes. Please modify your token's scopes at: https://github.com/settings/tokens.",
+                });
+            }
+            else if (Error is { } error)
             {
                 response["data"] = null;
                 response["errors"] = new JsonArray(new JsonObject { ["type"] = error.Type, ["message"] = error.Message, ["path"] = new JsonArray("repository") });

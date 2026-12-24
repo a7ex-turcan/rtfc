@@ -393,6 +393,11 @@ An organization that requires approval of fine-grained tokens lets an unapproved
 only public repositories, so GitHub answers `NOT_FOUND` for the private one, and the error
 text says so rather than "not found". And SAML single sign-on applies to classic tokens,
 which have to be authorized for the organization; the error text says where.
+A classic token with only `repo` turned up one more thing on its first day: GitHub refuses
+a whole query that asks for any field of a team, the slug of a team asked to review
+included, with `INSUFFICIENT_SCOPES` and no data, so every poll failed. The team's slug is
+now asked for only when the subscription lists `teams`, and a refusal over a scope is
+permanent, with text that names `read:org` when `teams` is the reason.
 
 ## The auto-answer run, exactly (§7.3)
 
@@ -475,6 +480,7 @@ they were checked; versions are what they were checked against.
 | A fine-grained token on GraphQL: the list query, `search(type: ISSUE, query: "… is:pr is:open author:@me")`, timelines with reviews, inline comments, `MergedEvent` and `ClosedEvent` (a merge records both) all answer on the owner's private repositories. `PullRequest.commits { commit }` is refused per node, `FORBIDDEN` "Resource not accessible by personal access token", without Contents; `PullRequest.statusCheckRollup` answers with its `state` and its `StatusContext` entries, while every `CheckRun` entry is `null` with that same error, so GitHub Actions results show only in the rollup's state. A repository outside the token answers `NOT_FOUND` at `repository` | `GitHubAdapter` and raw queries with the owner's probe token, printing shapes and counts only | 2026-12-24 |
 | Bots on GraphQL: `__typename` `Bot` with the login bare (`dotnet-policy-service`, `copilot-pull-request-reviewer`, `azure-pipelines`, `dotnet-maestro`), on comments, reviews and as the actor of review requests. In review threads of three or more comments, every later reply's `replyTo` is the thread's first comment (29 of 29 across kubernetes/kubernetes and rust-lang/rust), never the comment before it | Raw queries on public repositories with the probe token | 2026-12-24 |
 | A poll of kubernetes/kubernetes and rust-lang/rust an hour back through `GitHubAdapter`: a few seconds for both, a handful of points; rust gave `opened` and a `ReadyForReviewEvent` for a draft opened and readied a minute apart, which led to folding the second into the first | The probe script in the scratchpad | 2026-12-24 |
+| A classic token with only the `repo` scope, on a private organization repository: a query asking for `ReviewRequestedEvent.requestedReviewer { ... on Team { slug } }` is refused whole, with no `data`: "Your token has not been granted the required scopes to execute this query. The 'slug' field requires one of the following scopes: ['read:org', 'read:discussion'], but your token has only been granted the: ['repo'] scopes" | The owner's daemon, on the first poll of two subscriptions after 0.18.0, read from `rtfc sources --all` | 2026-12-24 |
 
 ## Schema history
 
@@ -515,7 +521,8 @@ block per version.
   review thread you started or wrote in; GitHub has no threads in a pull request's
   conversation, so an answer there reaches you only if it names you. A review request to a
   team counts only for the teams the subscription lists in `teams`, because reading your
-  team memberships would need an organization permission. A machine account that posts
+  team memberships would need an organization permission; with a classic token, even
+  listing `teams` needs `read:org`. A machine account that posts
   like a bot but is a user has to be listed in `ignore`. GitHub Enterprise Server and
   `ghe.com` hosts are derived from `--url` and were not tried.
 - **Sources are the three Atlassian Cloud products and GitHub.** Confluence brings comments and not
