@@ -248,7 +248,8 @@ public class AgyProcessRunnerTests
         }
 
         // Scope reached through a symlink allows reading both through the link and through the canonical path.
-        Assert.True(AgyProcessRunner.IsAllowedPath(scopeLink, okFile, out _));
+        Assert.True(CanonicalPath.TryResolve(okFile, out var canonicalOkFile));
+        Assert.True(AgyProcessRunner.IsAllowedPath(scopeLink, canonicalOkFile, out _));
         Assert.True(AgyProcessRunner.IsAllowedPath(scopeLink, Path.Combine(scopeLink, "ok.txt"), out _));
 
         // Direct escape, intermediate directory escape, chained symlink escape, and '..' after symlink are all denied.
