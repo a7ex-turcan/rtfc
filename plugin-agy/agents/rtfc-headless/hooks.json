@@ -1,0 +1,15 @@
+{
+  "rtfc-headless-guard": {
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "rtfc hook"
+          }
+        ]
+      }
+    ]
+  }
+}

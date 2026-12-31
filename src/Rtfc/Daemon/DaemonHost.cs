@@ -99,7 +99,7 @@ public static class DaemonHost
         builder.Services.AddSingleton(self);
         builder.Services.AddSingleton(db);
         builder.Services.AddSingleton<ITransport>(transport);
-        var claude = new ClaudeProcessRunner(config.ClaudePath ?? "claude");
+        var claude = CreateHeadlessRunner(config);
         builder.Services.AddSingleton(sp => new Node(
             home, self, db, transport,
             new NodeOptions(HintHosts.Resolve(config), config.AutoAnswer ?? new AutoAnswerConfig(), (config.Outbox ?? new OutboxConfig()).ToSettings()), claude,
@@ -524,6 +524,15 @@ public static class DaemonHost
             File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
         }
     }
+
+    /// <summary>Selects the headless auto-answer runner from <c>config.json</c>: <c>claude</c> (default) or <c>agy</c>; unknown values fail closed.</summary>
+    internal static IClaudeRunner CreateHeadlessRunner(RtfcConfig config) =>
+        (config.HeadlessRunner ?? "claude").ToLowerInvariant() switch
+        {
+            "" or "claude" => new ClaudeProcessRunner(config.ClaudePath ?? "claude"),
+            "agy" => new AgyProcessRunner(config.AgyPath ?? "agy", config.AgyModel),
+            var other => new InvalidHeadlessRunner(other),
+        };
 }
 
 /// <summary>

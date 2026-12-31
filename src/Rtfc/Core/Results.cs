@@ -232,14 +232,17 @@ public sealed record OutboxConfig(int ExpiryHours = 168, int PumpIntervalSeconds
 public sealed record OutboxSettings(TimeSpan Expiry, TimeSpan PumpInterval, TimeSpan Retention);
 
 /// <summary>
-/// Per-device settings in <c>config.json</c>. <c>ClaudePath</c> defaults to <c>claude</c> on PATH. <c>AlwaysOn</c> keeps the daemon
+/// Per-device settings in <c>config.json</c>. <c>HeadlessRunner</c> chooses <c>claude</c> (default) or <c>agy</c> for
+/// headless auto-answer (spec §7.3, §9.5); <c>ClaudePath</c> and <c>AgyPath</c> default to <c>claude</c> and <c>agy</c> on PATH,
+/// and <c>AgyModel</c> optionally pins the model for headless <c>agy</c> runs. <c>AlwaysOn</c> keeps the daemon
 /// running with no session open (spec §3.1); <c>rtfc daemon always-on</c> sets it together with the login item. <c>HintHosts</c> is an
 /// exact list that replaces auto-detection; <c>ExtraHintHosts</c> and <c>SkipHintHosts</c> are what <c>rtfc hints add</c> and
 /// <c>remove</c> change on top of it (spec §8.4).
 /// </summary>
 public sealed record RtfcConfig(
     int Port, string[]? HintHosts, string? ClaudePath = null, AutoAnswerConfig? AutoAnswer = null, OutboxConfig? Outbox = null, bool? AlwaysOn = null,
-    string[]? ExtraHintHosts = null, string[]? SkipHintHosts = null)
+    string[]? ExtraHintHosts = null, string[]? SkipHintHosts = null,
+    string? HeadlessRunner = null, string? AgyPath = null, string? AgyModel = null)
 {
     public static RtfcConfig Default => new(Net.TcpTransport.DefaultPort, null);
 }

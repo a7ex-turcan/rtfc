@@ -592,6 +592,28 @@ Project source subscriptions work identically from either `<project>/.agents/rtf
 or `<project>/.claude/rtfc.local.json` (keep subscriptions in one of the two per project),
 and still require `rtfc sources approve` in a terminal to activate.
 
+#### Headless auto-answer powered by Antigravity (`agy`)
+
+With `plugin-agy` installed (`agy plugin install …/plugin-agy`), Antigravity can also power
+`rtfc auto <contact> headless --scope <dir>` while you are away. Set `"headlessRunner": "agy"`
+in `config.json` (and optionally `"agyPath"` if `agy` isn't on the daemon's `PATH`, or
+`"agyModel"` to pick a faster model such as `"flash"`):
+
+```json
+{
+  "port": 47822,
+  "headlessRunner": "agy",
+  "agyModel": "flash"
+}
+```
+
+The bundled `rtfc-headless` custom agent omits default tools and exposes only `read_file`;
+`--settings` denies writes, shell commands, MCP tools, web/browser access, and secret files;
+the agent's `PreToolUse` hook enforces strict scope containment (including symlink checks)
+and secret-file denial; and `rtfc` provides a safe non-secret file listing on stdin alongside
+the untrusted message. All §7.4 guards (origin, hop limit, hourly caps, size cap, timeout)
+apply unchanged.
+
 #### Messaging between Claude Code and Antigravity on the same machine
 
 - **Shared identity & inbox:** If both Claude Code and Antigravity use the default home
@@ -696,6 +718,9 @@ replaces the older daemon, so an always-on daemon doesn't keep running the old r
   "extraHintHosts": ["alex.tailnet.ts.net"],
   "skipHintHosts": ["192.168.121.1"],
   "claudePath": "/usr/local/bin/claude",
+  "headlessRunner": "claude",
+  "agyPath": "/usr/local/bin/agy",
+  "agyModel": "flash",
   "autoAnswer": { "perContactPerHour": 10, "globalPerHour": 30, "inboundPerDevicePerHour": 120, "timeoutSeconds": 180, "maxBudgetUsd": 0.5 },
   "outbox": { "expiryHours": 168, "pumpIntervalSeconds": 30, "retentionDays": 30 }
 }

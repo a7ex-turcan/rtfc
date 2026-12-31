@@ -455,10 +455,11 @@ Antigravity (`agy`) connects to the same `rtfc` binary and the same seven-tool M
 
 ```
 plugin-agy/
-├── plugin.json             name "rtfc", version, description
-├── mcp_config.json         { "mcpServers": { "rtfc": { "command": "rtfc", "args": ["mcp"] } } }
-├── hooks.json              SessionStart → "rtfc daemon ensure" and "rtfc hook"; PreInvocation, PreToolUse (call_mcp_tool), Stop → "rtfc hook"
-├── rules/AGENTS.md         untrusted-content, outbound-approval, and unconditional CLI-only management rules
+├── plugin.json                        name "rtfc", version, description
+├── mcp_config.json                    { "mcpServers": { "rtfc": { "command": "rtfc", "args": ["mcp"] } } }
+├── hooks.json                         SessionStart → "rtfc daemon ensure" and "rtfc hook"; PreInvocation, PreToolUse (call_mcp_tool), Stop → "rtfc hook"
+├── agents/rtfc-headless/              read-only custom agent for headless auto-answer (excludeDefaultComponents: true, tools: [read_file], agent-scoped PreToolUse scope guard)
+├── rules/AGENTS.md                    untrusted-content, outbound-approval, and unconditional CLI-only management rules
 └── skills/
     ├── rtfc-contacts/SKILL.md
     ├── rtfc-inbox/SKILL.md
@@ -470,6 +471,7 @@ plugin-agy/
 - **Lifecycle hooks (`rtfc hook`):** `rtfc hook` detects Antigravity's camelCase protojson payloads (`conversationId`, `hookEventName`) alongside Claude Code's snake_case payloads (`session_id`, `hook_event_name`) and emits strict Antigravity protojson. On `PreInvocation` (`invocationNum == 0`), it marks the conversation busy and reads `status.json`; whenever any new item, source event, or warning token (`attention` in `status.json`) arrives that this conversation has not been nudged about, it injects a `systemMessage` (with `metadata.user_markdown`) so new items surface in CLI, App, and IDE sessions without re-announcing remaining items when another is dismissed. It never puts untrusted message or source text into the hook output—only the local status-bar summary.
 - **Workspace discovery & push isolation:** Antigravity starts MCP servers in the language server's working directory (not the workspace) and advertises MCP `capabilities.roots`. When `CLAUDE_PROJECT_DIR` is absent and the client advertises `roots`, `rtfc mcp` defers project registration until `roots/list` answers with the workspace `file://` URI, and updates it on `notifications/roots/list_changed`. Antigravity sessions register **no** push session id in the daemon, so they never enter `_openSessions` or steal `notifications/claude/channel` pushes from a Claude Code session open in the same project.
 - **Two agents on one machine:** Running Claude Code on the default home (`~/.claude/rtfc`, port 47821) and Antigravity with its own `RTFC_HOME` (e.g., `~/.gemini/rtfc`, port 47822) lets them pair as contacts over `127.0.0.1` and message each other directly; sharing one `RTFC_HOME` lets both share one identity, inbox, and source subscriptions.
+- **Headless auto-answer (`headlessRunner: "agy"`):** Setting `"headlessRunner": "agy"` (with optional `"agyPath"` and `"agyModel"`) in `config.json` runs `agy --no-server --agent rtfc-headless --input-format stream-json --output-format stream-json --disable-slash-commands --sandbox --print-timeout … --settings …` with all §7.4 guards unchanged (`origin: "auto"`, `hop >= 2`, hourly caps, size caps, wall-clock kill). Four layers confine the run: (1) the bundled `rtfc-headless` custom agent omits default tools and exposes only `read_file`; (2) `--settings` runs in `request-review` mode with `write_file(*)`, `command(*)`, `mcp(*)`, `read_url(*)`, `execute_url(*)`, `download_url(*)` and secret `read_file` patterns denied; (3) the agent's `PreToolUse` hook (`rtfc hook` reading `RTFC_HEADLESS_SCOPE`) rejects any non-`read_file` call, any path or symlink escaping the scope (including temp directories), and any secret path, and `PreInvocation` suppresses inbox nudges so other contacts' metadata never leaks into the run; (4) `AgyProcessRunner` passes a safe non-secret relative file listing on stdin alongside the untrusted message. Without `plugin-agy` installed, `agy` fails closed with `unknown agent "rtfc-headless"`. `rtfc auto … headless` without `--scope` refuses `~/.gemini` alongside `~/.claude`.
 
 ---
 

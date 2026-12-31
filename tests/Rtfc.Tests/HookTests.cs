@@ -679,4 +679,52 @@ public class HookTests
         Assert.Equal(3, lines.Length);
         Assert.DoesNotContain("\"error\"", output.ToString(), StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void Antigravity_headless_hook_allows_only_non_secret_read_file_inside_scope_and_suppresses_nudges()
+    {
+        using var temp = new TempHome();
+        var scope = Path.Combine(temp.Home.Root, "scope");
+        Directory.CreateDirectory(scope);
+        File.WriteAllText(Path.Combine(scope, "retry.txt"), "five attempts");
+        File.WriteAllText(Path.Combine(scope, ".env"), "SECRET=1");
+        File.WriteAllText(Path.Combine(temp.Home.Root, "outside.txt"), "OUTSIDE=1");
+        StatusFile.Write(temp.Home.StatusPath, new StatusSnapshot(new StatusGlobal(1, ["alice"], Attention: ["m:01A"]), [], Away: false));
+
+        string RunHeadless(string eventName, JsonObject payload)
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(payload.ToJsonString());
+            var stdout = new StringWriter();
+            Commands.HandleAntigravityHeadlessHook(new CommandContext(temp.Home, stdout, new StringWriter(), Ct), doc.RootElement, eventName, scope);
+            return stdout.ToString().Trim();
+        }
+
+        // PreInvocation never leaks inbox nudges into a headless run.
+        var pre = AgyEvent("PreInvocation");
+        pre["invocationNum"] = 0;
+        Assert.Equal("{}", RunHeadless("PreInvocation", pre));
+
+        // Any tool other than read_file is denied.
+        foreach (var tool in new[] { "run_command", "write_file", "edit_file", "call_mcp_tool", "invoke_subagent", "search_web" })
+        {
+            var ev = AgyEvent("PreToolUse");
+            ev["toolCall"] = new JsonObject { ["id"] = "tc", ["name"] = tool, ["args"] = new JsonObject() };
+            var res = JsonNode.Parse(RunHeadless("PreToolUse", ev))!.AsObject();
+            Assert.Equal("deny", res["decision"]!.GetValue<string>());
+        }
+
+        // read_file inside scope on a non-secret file passes.
+        var okRead = AgyEvent("PreToolUse");
+        okRead["toolCall"] = new JsonObject { ["id"] = "tc", ["name"] = "read_file", ["args"] = new JsonObject { ["Path"] = Path.Combine(scope, "retry.txt") } };
+        Assert.Equal("{}", RunHeadless("PreToolUse", okRead));
+
+        // read_file outside scope or on a secret file is denied.
+        foreach (var badPath in new[] { Path.Combine(temp.Home.Root, "outside.txt"), "../outside.txt", Path.Combine(scope, ".env"), Path.Combine(scope, "sub", "id_rsa"), "" })
+        {
+            var ev = AgyEvent("PreToolUse");
+            ev["toolCall"] = new JsonObject { ["id"] = "tc", ["name"] = "read_file", ["args"] = new JsonObject { ["Path"] = badPath } };
+            var res = JsonNode.Parse(RunHeadless("PreToolUse", ev))!.AsObject();
+            Assert.Equal("deny", res["decision"]!.GetValue<string>());
+        }
+    }
 }
