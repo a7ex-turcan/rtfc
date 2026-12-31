@@ -597,13 +597,13 @@ and still require `rtfc sources approve` in a terminal to activate.
 With `plugin-agy` installed (`agy plugin install …/plugin-agy`), Antigravity can also power
 `rtfc auto <contact> headless --scope <dir>` while you are away. Set `"headlessRunner": "agy"`
 in `config.json` (and optionally `"agyPath"` if `agy` isn't on the daemon's `PATH`, or
-`"agyModel"` to pick a faster model such as `"flash"`):
+`"agyModel"` to pick a faster model from `agy models` such as `"Gemini Helium (Low)"`):
 
 ```json
 {
   "port": 47822,
   "headlessRunner": "agy",
-  "agyModel": "flash"
+  "agyModel": "Gemini Helium (Low)"
 }
 ```
 
@@ -614,6 +614,28 @@ files/folders; before launching `agy`, `rtfc` canonicalizes the scope (`realpath
 (passed on stdin inside a data fence and enforced by `rtfc hook`); and the fail-closed
 `PreToolUse` hook permits only exact canonical matches from that allowlist. All §7.4 guards
 (origin, hop limit, hourly caps, size cap, timeout) apply unchanged.
+
+#### Live push into an interactive Antigravity session (`session` mode)
+
+An open Antigravity conversation (in `agy` CLI, `agy --hub`, Antigravity App, or IDE) can
+receive incoming contact messages and `mode: "session"` source items live while idle, behind
+the same accept gate as Claude Code:
+
+1. Inside the Antigravity conversation that should receive pushes, run **`/rtfc-listen`**
+   (which starts `rtfc listen` in the background for that conversation).
+2. In your terminal, route a contact (or approve a `"mode": "session"` source subscription)
+   to it:
+
+   ```bash
+   rtfc auto sasha session
+   # Or, when several Antigravity conversations are listening, pick one explicitly:
+   rtfc auto sasha session --session <conversation-id>
+   ```
+
+When an item arrives and the conversation is idle, `rtfc listen` opens the accept gate on
+disk before waking the conversation via `agentapi send-message`: every tool (and any child
+subagent) is blocked by `rtfc hook` until Antigravity gives you the gist and you answer
+**Accept** in `ask_question`.
 
 #### Messaging between Claude Code and Antigravity on the same machine
 
@@ -721,7 +743,7 @@ replaces the older daemon, so an always-on daemon doesn't keep running the old r
   "claudePath": "/usr/local/bin/claude",
   "headlessRunner": "claude",
   "agyPath": "/usr/local/bin/agy",
-  "agyModel": "flash",
+  "agyModel": "Gemini Helium (Low)",
   "autoAnswer": { "perContactPerHour": 10, "globalPerHour": 30, "inboundPerDevicePerHour": 120, "timeoutSeconds": 180, "maxBudgetUsd": 0.5 },
   "outbox": { "expiryHours": 168, "pumpIntervalSeconds": 30, "retentionDays": 30 }
 }

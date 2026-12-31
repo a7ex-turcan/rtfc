@@ -920,14 +920,21 @@ public sealed partial class Node : IAsyncDisposable
                 return new ManagementResult(ManagementStatus.Ok, contact.Handle);
 
             case "session":
-                if (string.IsNullOrWhiteSpace(session))
+                var trimmedSession = session?.Trim();
+                if (string.IsNullOrWhiteSpace(trimmedSession))
                 {
                     return new ManagementResult(ManagementStatus.Invalid, contact.Handle,
-                        "Session auto-answer is set from inside the Claude Code session that should answer: run /rtfc:auto there.");
+                        "Session auto-answer needs a session id: run /rtfc:auto inside Claude Code, or start /rtfc-listen in Antigravity (or pass --session <id>).");
                 }
 
-                _db.UpsertContact(contact with { InboundMode = InboundMode.AutoSession, AutoScope = null, AutoOwnerDevice = Self.DeviceId, AutoSession = session.Trim(), Rev = contact.Rev + 1 });
-                _logger.LogInformation("Auto-answer in session {Session} for {Handle}", session.Trim(), contact.Handle);
+                if (!SessionGates.IsValidId(trimmedSession))
+                {
+                    return new ManagementResult(ManagementStatus.Invalid, contact.Handle,
+                        $"'{trimmedSession}' is not a valid session id.");
+                }
+
+                _db.UpsertContact(contact with { InboundMode = InboundMode.AutoSession, AutoScope = null, AutoOwnerDevice = Self.DeviceId, AutoSession = trimmedSession, Rev = contact.Rev + 1 });
+                _logger.LogInformation("Auto-answer in session {Session} for {Handle}", trimmedSession, contact.Handle);
                 return new ManagementResult(ManagementStatus.Ok, contact.Handle);
 
             default:

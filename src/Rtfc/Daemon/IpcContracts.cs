@@ -19,6 +19,7 @@ public static class IpcRoutes
     public const string Outbox = "/v1/outbox";
     public const string Away = "/v1/away";
     public const string Projects = "/v1/projects";
+    public const string Sessions = "/v1/sessions";
     public const string Hints = "/v1/hints";
     public const string Sources = "/v1/sources";
     public const string SourcesApprove = "/v1/sources/approve";
@@ -57,8 +58,8 @@ public sealed record DaemonStatus(
 /// <summary><c>From</c> is the sending session's directory (spec §7.6); <c>Project</c> names one of the recipient's projects.</summary>
 public sealed record SendRequest(string To, string Text, bool Leave = false, string? Project = null, string? From = null);
 
-/// <summary><c>Session</c> is the Claude Code session registering (spec §10.4), so source items in session mode know where it is open.</summary>
-public sealed record ProjectRequest(string Directory, string? Session = null);
+/// <summary><c>Session</c> is the interactive session registering (spec §10.4), and <c>Client</c> names the host (<c>claude</c> or <c>agy</c>).</summary>
+public sealed record ProjectRequest(string Directory, string? Session = null, string? Client = null);
 
 public sealed record ToggleRequest(bool On);
 
@@ -110,6 +111,7 @@ public sealed record IpcError(string Error);
 [JsonSerializable(typeof(InboxListing))]
 [JsonSerializable(typeof(ProjectRequest))]
 [JsonSerializable(typeof(ProjectView))]
+[JsonSerializable(typeof(OpenSessionView[]))]
 [JsonSerializable(typeof(InboxOpened))]
 [JsonSerializable(typeof(InviteResult))]
 [JsonSerializable(typeof(AcceptResult))]

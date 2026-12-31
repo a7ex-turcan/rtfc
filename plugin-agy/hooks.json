@@ -18,7 +18,18 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "call_mcp_tool",
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "rtfc hook"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "ask_question",
         "hooks": [
           {
             "type": "command",

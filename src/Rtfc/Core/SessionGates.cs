@@ -9,6 +9,15 @@ public static class GateState
     public const string Declined = "declined";
 }
 
+public static class SessionClient
+{
+    public const string Claude = "claude";
+    public const string Antigravity = "agy";
+}
+
+/// <summary>An open interactive session holding a push lease on this daemon.</summary>
+public sealed record OpenSessionView(string Session, string Project, string Client);
+
 /// <summary>
 /// What the hook tells the daemon about a pushed item: the user's answer, or that the turn ended with nothing to ask. For a source
 /// item, <c>NoAction</c> is the user choosing "Nothing to do", <c>Later</c> is "Later", and <c>Dismissed</c> and <c>Kept</c> are
@@ -90,9 +99,10 @@ public static class SessionGates
         }
     }
 
-    /// <summary>Session ids come from Claude Code and look like GUIDs; anything else is refused rather than used as a file name.</summary>
+    /// <summary>Session ids come from Claude Code or Antigravity and look like GUIDs; anything else is refused rather than used as a file name.</summary>
+    public static bool IsValidId(string? sessionId) =>
+        sessionId is { Length: > 0 and <= 128 } && sessionId.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
+
     public static string? PathFor(RtfcHome home, string sessionId) =>
-        sessionId.Length is > 0 and <= 128 && sessionId.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_')
-            ? Path.Combine(home.GatesDirectory, sessionId + ".json")
-            : null;
+        IsValidId(sessionId) ? Path.Combine(home.GatesDirectory, sessionId + ".json") : null;
 }

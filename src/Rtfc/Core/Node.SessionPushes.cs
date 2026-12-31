@@ -151,13 +151,18 @@ public sealed partial class Node
     }
 
     /// <summary>Where a push went, in the words of its notes.</summary>
-    private string SessionLabel(string session, SessionEvent pushed) =>
-        pushed.Kind == InboxKind.Source
-            ? $"your Claude Code session in {(_openSessions.TryGetValue(session, out var open) && _db.GetProject(open.ProjectId) is { } project ? project.Name : "its project")}"
-            : $"the Claude Code session that answers {pushed.From}";
+    private string SessionLabel(string session, SessionEvent pushed)
+    {
+        var host = SessionHostName(session);
+        return pushed.Kind == InboxKind.Source
+            ? $"your {host} session in {(_openSessions.TryGetValue(session, out var open) && _db.GetProject(open.ProjectId) is { } project ? project.Name : "its project")}"
+            : $"the {host} session that answers {pushed.From}";
+    }
 
     private string NotShownNote(string session, SessionEvent pushed) =>
-        $"Not sent into {SessionLabel(session, pushed)}: it does not show rtfc's pushes, most likely because it was started without {ChannelsFlag}. Restart it with that flag and this is offered again. It waits here.";
+        IsAntigravitySession(session)
+            ? $"Not sent into {SessionLabel(session, pushed)}: it does not show rtfc's pushes. Start /rtfc-listen there again and this is offered again. It waits here."
+            : $"Not sent into {SessionLabel(session, pushed)}: it does not show rtfc's pushes, most likely because it was started without {ChannelsFlag}. Restart it with that flag and this is offered again. It waits here.";
 
     /// <summary>
     /// From the plugin's hook (spec §7.3): a pushed item became a prompt in the session, so the session shows rtfc's pushes. A
@@ -181,7 +186,7 @@ public sealed partial class Node
         if (late && _db.GetMessage(id) is { State: InboxState.Parked })
         {
             _db.CountAttempt(id);
-            _db.SetMessageNote(id, $"Sent into your Claude Code session; it showed up there late, at {Timestamps.Format(now)}.", now);
+            _db.SetMessageNote(id, $"Sent into your {SessionHostName(session)} session; it showed up there late, at {Timestamps.Format(now)}.", now);
         }
 
         if (wasNotShowing)
@@ -254,9 +259,12 @@ public sealed partial class Node
         foreach (var (session, unseen) in lost)
         {
             var label = SessionLabel(session, unseen.Event);
+            var agy = IsAntigravitySession(session);
             _db.UncountAttempt(unseen.Event.Id);
             _db.SetMessageNote(unseen.Event.Id,
-                $"Sent into {label} at {Timestamps.Format(unseen.SentAt)}, but it never showed up there. Claude Code drops rtfc's pushes in a session started without {ChannelsFlag}, so nothing more is sent there until it restarts with that flag; then this is offered again. It waits here.",
+                agy
+                    ? $"Sent into {label} at {Timestamps.Format(unseen.SentAt)}, but it never showed up there; nothing more is sent there until /rtfc-listen restarts, when this is offered again. It waits here."
+                    : $"Sent into {label} at {Timestamps.Format(unseen.SentAt)}, but it never showed up there. Claude Code drops rtfc's pushes in a session started without {ChannelsFlag}, so nothing more is sent there until it restarts with that flag; then this is offered again. It waits here.",
                 now);
             _logger.LogWarning("A push into {Label} ({Session}) never showed up there; nothing more goes to that session until it restarts", label, session);
         }
@@ -313,9 +321,12 @@ public sealed partial class Node
     /// </summary>
     private void OfferWaiting(string session, ProjectRow project)
     {
-        lock (_pushLock)
+        if (!IsAntigravitySession(session))
         {
-            _notBefore[session] = _clock.GetUtcNow() + _pushSettings.OpenGrace;
+            lock (_pushLock)
+            {
+                _notBefore[session] = _clock.GetUtcNow() + _pushSettings.OpenGrace;
+            }
         }
 
         var contacts = _db.ListContacts().Where(c => c.Status == ContactStatus.Active).ToDictionary(c => c.PersonId, StringComparer.Ordinal);

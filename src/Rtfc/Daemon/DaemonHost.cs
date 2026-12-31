@@ -251,9 +251,11 @@ public static class DaemonHost
                 return Results.Json(new IpcError("A JSON body with 'directory' is required."), IpcJson.Default.IpcError, statusCode: 400);
             }
 
-            var project = node.RegisterProject(request.Directory, request.Session);
+            var project = node.RegisterProject(request.Directory, request.Session, request.Client);
             return Results.Json(new ProjectView(project.Name, ProjectPaths.Root(request.Directory)), IpcJson.Default.ProjectView);
         });
+
+        app.MapGet(IpcRoutes.Sessions, IResult () => Results.Json(node.OpenSessions(), IpcJson.Default.OpenSessionViewArray));
 
         app.MapPost(IpcRoutes.Inbox + "/{id}/open", IResult (string id) =>
             node.Open(id) is { } opened

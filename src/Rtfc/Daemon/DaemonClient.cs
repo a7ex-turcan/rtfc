@@ -86,11 +86,20 @@ public sealed class DaemonClient : IDisposable
     }
 
     /// <summary>Tells the daemon which project a session runs in (spec §10.2).</summary>
-    public Task<ProjectView> RegisterProjectAsync(string directory, CancellationToken cancellationToken) => RegisterProjectAsync(directory, session: null, cancellationToken);
+    public Task<ProjectView> RegisterProjectAsync(string directory, CancellationToken cancellationToken) =>
+        RegisterProjectAsync(directory, session: null, client: null, cancellationToken);
 
-    /// <summary>The same, naming the Claude Code session, so a source item in session mode can find it (spec §10.4).</summary>
+    /// <summary>The same, naming the session, so a source item in session mode can find it (spec §10.4).</summary>
     public Task<ProjectView> RegisterProjectAsync(string directory, string? session, CancellationToken cancellationToken) =>
-        PostAsync(IpcRoutes.Projects, new ProjectRequest(directory, session), IpcJson.Default.ProjectRequest, IpcJson.Default.ProjectView, cancellationToken);
+        RegisterProjectAsync(directory, session, client: null, cancellationToken);
+
+    /// <summary>The same, also naming the client host (<c>claude</c> or <c>agy</c>).</summary>
+    public Task<ProjectView> RegisterProjectAsync(string directory, string? session, string? client, CancellationToken cancellationToken) =>
+        PostAsync(IpcRoutes.Projects, new ProjectRequest(directory, session, client), IpcJson.Default.ProjectRequest, IpcJson.Default.ProjectView, cancellationToken);
+
+    /// <summary>Open interactive sessions currently holding a push lease on the daemon.</summary>
+    public Task<OpenSessionView[]> OpenSessionsAsync(CancellationToken cancellationToken) =>
+        GetAsync(IpcRoutes.Sessions, IpcJson.Default.OpenSessionViewArray, cancellationToken);
 
     /// <summary>Dismissed, not found, or kept because events came in after the item was last shown.</summary>
     public async Task<DismissResult> DismissAsync(string id, CancellationToken cancellationToken)
