@@ -37,5 +37,5 @@ daemon against it, and don't touch `~/.claude/settings.json` unless the user ask
 ## Every change lands in the changelog
 
 A user-visible change gets a line under `[Unreleased]` in `CHANGELOG.md` in the same
-commit. A release bumps the version in the three places `CHANGELOG.md` names, and CI
+commit. A release bumps the version in the four places `CHANGELOG.md` names, and CI
 fails if they disagree.

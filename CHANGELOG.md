@@ -9,11 +9,11 @@ major for a breaking change to the CLI, the MCP tools, or the wire protocol.
 separately (`hello.v` and the envelope's `v`, both `1`); a daemon refuses to talk to a peer
 speaking another version, so two people must run compatible releases.
 
-The version is declared in three places that must move together, and CI checks that they
+The version is declared in four places that must move together, and CI checks that they
 do: `<Version>` in `src/Rtfc/Rtfc.csproj` (the `rtfc` command, `rtfc --version`, and the MCP
-server's `serverInfo.version`), `version` in `plugin/.claude-plugin/plugin.json`, and the
-newest section below. Pushing a `vX.Y.Z` tag runs the release workflow, which checks the
-tag against those three, builds Native AOT binaries for Linux, macOS and Windows, runs the
+server's `serverInfo.version`), `version` in `plugin/.claude-plugin/plugin.json` and in
+`plugin-agy/plugin.json`, and the newest section below. Pushing a `vX.Y.Z` tag runs the
+release workflow, which checks the tag against those four, builds Native AOT binaries for Linux, macOS and Windows, runs the
 end-to-end story against the binary that ships, and publishes a
 [GitHub Release](https://github.com/a7ex-turcan/rtfc/releases) with the matching section
 below as its notes. GitHub Releases only: rtfc is not on NuGet, by decision.

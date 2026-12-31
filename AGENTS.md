@@ -350,9 +350,10 @@ flag, a status, wire behaviour, a fixed bug someone could have hit) gets a line 
 `[Unreleased]` in the same commit, written for the person using rtfc, not for the
 reviewer. Internal refactors don't.
 
-A release is a commit that moves the version in all three places, and CI fails if they
+A release is a commit that moves the version in all four places, and CI fails if they
 disagree: `<Version>` in `src/Rtfc/Rtfc.csproj`, `version` in
-`plugin/.claude-plugin/plugin.json`, and a new `## [x.y.z] - date` section at the top of
+`plugin/.claude-plugin/plugin.json` and in `plugin-agy/plugin.json`, and a new
+`## [x.y.z] - date` section at the top of
 the changelog with the `[Unreleased]` items moved into it and the link references at the
 bottom updated. Semver: patch for fixes, minor for additive features, major for a breaking
 change to the CLI, the MCP tools or the wire protocol; before 1.0, minor may break. Tag it
