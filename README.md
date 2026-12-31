@@ -632,10 +632,13 @@ the same accept gate as Claude Code:
    rtfc auto sasha session --session <conversation-id>
    ```
 
-When an item arrives and the conversation is idle, `rtfc listen` opens the accept gate on
-disk before waking the conversation via `agentapi send-message`: every tool (and any child
-subagent) is blocked by `rtfc hook` until Antigravity gives you the gist and you answer
-**Accept** in `ask_question`.
+When an item arrives and the conversation is idle, `rtfc listen` writes the payload to a
+private file under `pushes/<conversationId>/`, opens the accept gate on disk, and wakes
+the conversation via `agentapi send-message` with a short content-free notice (`PreInvocation`
+then injects the payload over `stdout`, keeping message and source text off process command
+lines): every tool (and any child subagent) is blocked by `rtfc hook` until Antigravity
+gives you the gist and you answer **Accept** in `ask_question`. The listener exits
+automatically when the conversation is archived or deleted, or its session closes.
 
 #### Messaging between Claude Code and Antigravity on the same machine
 

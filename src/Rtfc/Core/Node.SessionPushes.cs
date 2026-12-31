@@ -201,6 +201,42 @@ public sealed partial class Node
         }
     }
 
+    /// <summary>
+    /// From <c>rtfc listen</c>: waking the Antigravity conversation failed for this item, so the attempt is returned and the item
+    /// stays parked in the inbox with a note while the listener remains connected for later items.
+    /// </summary>
+    public void PushDeliveryFailed(string session, string id, string? reason)
+    {
+        SessionEvent? pushed = null;
+        lock (_pushLock)
+        {
+            if (_unseen.TryGetValue(session, out var unseen) && unseen.Event.Id == id)
+            {
+                pushed = unseen.Event;
+                _unseen.Remove(session);
+                _lastPush.Remove(session);
+            }
+        }
+
+        if (_db.GetMessage(id) is { State: InboxState.Parked or InboxState.Read } message)
+        {
+            var label = pushed is not null
+                ? SessionLabel(session, pushed)
+                : $"your {SessionHostName(session)} session";
+            var detail = string.IsNullOrWhiteSpace(reason) ? "delivery failed" : reason.Trim();
+            if (detail.Length > 160)
+            {
+                detail = detail[..160] + "...";
+            }
+
+            var now = _clock.GetUtcNow();
+            _db.UncountAttempt(message.Id);
+            _db.SetMessageNote(message.Id, $"Not sent into {label}: {detail}. It waits here.", now);
+            WriteStatus();
+            InboxChanged?.Invoke();
+        }
+    }
+
     /// <summary>A decision the hook reported about an item is proof enough that it showed up.</summary>
     private void ShownSomewhere(string id)
     {
@@ -234,7 +270,8 @@ public sealed partial class Node
         {
             foreach (var (session, unseen) in _unseen.ToList())
             {
-                if (_sessions is null || !_sessions.IsOpen(session) || SessionGates.Read(_home, session)?.Id == unseen.Event.Id)
+                if (_sessions is null || !_sessions.IsOpen(session)
+                    || (SessionGates.Read(_home, session) is { Claimed: true } gate && gate.Id == unseen.Event.Id))
                 {
                     _unseen.Remove(session);
                 }

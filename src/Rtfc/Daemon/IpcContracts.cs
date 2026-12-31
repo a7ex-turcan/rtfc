@@ -32,6 +32,7 @@ public static class IpcRoutes
     public static string InboxDismiss(string id) => $"{Inbox}/{Uri.EscapeDataString(id)}/dismiss";
     public static string InboxGate(string id) => $"{Inbox}/{Uri.EscapeDataString(id)}/gate";
     public static string InboxShown(string id) => $"{Inbox}/{Uri.EscapeDataString(id)}/shown";
+    public static string InboxUnshown(string id) => $"{Inbox}/{Uri.EscapeDataString(id)}/unshown";
 
     // Management (spec §9.3). On the user-only socket, reached by the CLI; never an MCP tool.
     public static string ContactAuto(string handle) => $"{Contacts}/{Uri.EscapeDataString(handle)}/auto";
@@ -78,6 +79,9 @@ public sealed record GateRequest(bool Accepted, string? Outcome = null);
 /// <summary>From the plugin's hook: a pushed item became a prompt in this session, so the session shows rtfc's pushes (spec §7.3).</summary>
 public sealed record ShownRequest(string Session);
 
+/// <summary>From <c>rtfc listen</c>: waking the Antigravity conversation failed, so the push was not delivered and stays in the inbox.</summary>
+public sealed record UnshownRequest(string Session, string? Reason = null);
+
 /// <summary>A third-party account's public half (spec §10.5). The token never travels here: the CLI wrote it to a file.</summary>
 public sealed record AccountRequest(string Name, string Type, string BaseUrl, string Login, string? AccountId, bool Stream = false);
 
@@ -94,6 +98,7 @@ public sealed record IpcError(string Error);
 [JsonSerializable(typeof(AutoRequest))]
 [JsonSerializable(typeof(GateRequest))]
 [JsonSerializable(typeof(ShownRequest))]
+[JsonSerializable(typeof(UnshownRequest))]
 [JsonSerializable(typeof(AccountRequest))]
 [JsonSerializable(typeof(AccountView[]))]
 [JsonSerializable(typeof(SourceView[]))]

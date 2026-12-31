@@ -162,6 +162,7 @@ public static class Commands
         // Session mode answers in the interactive Claude Code or Antigravity session designated here (spec §7.3, §9.5).
         string? session = null;
         var antigravitySession = false;
+        var unverifiedExplicitSession = false;
         string? antigravityProject = null;
         if (target.mode == "session")
         {
@@ -174,7 +175,17 @@ public static class Commands
                 }
 
                 session = explicitSession;
-                antigravitySession = string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CLAUDE_CODE_SESSION_ID"));
+                var openMatch = (await client.OpenSessionsAsync(ctx.CancellationToken).ConfigureAwait(false))
+                    .FirstOrDefault(s => s.Session == explicitSession);
+                if (openMatch is not null)
+                {
+                    antigravitySession = openMatch.Client == SessionClient.Antigravity;
+                    antigravityProject = antigravitySession ? openMatch.Project : null;
+                }
+                else
+                {
+                    unverifiedExplicitSession = true;
+                }
             }
             else if (Environment.GetEnvironmentVariable("CLAUDE_CODE_SESSION_ID") is { Length: > 0 } claudeSession)
             {
@@ -236,6 +247,8 @@ public static class Commands
         ctx.Out.WriteLine(target.mode switch
         {
             "off" => $"Messages from {who} park until you look at them.",
+            "session" when unverifiedExplicitSession => $"Messages from {who} will come into session {session} once it is listening: the agent gives you the gist and "
+                + $"asks Accept or Decline, and nothing runs until you accept. Note: no session with id {session} is currently listening, so messages wait in your inbox until it opens. Turn it off with: {undo}",
             "session" when antigravitySession => $"Messages from {who} now come into Antigravity session {session}{(antigravityProject is null ? "" : $" ({antigravityProject})")} as they arrive: "
                 + "Antigravity gives you the gist and asks Accept or Decline, and nothing runs until you accept. The session receives them while `rtfc listen` "
                 + $"(/rtfc-listen) is running there; otherwise they wait in your inbox. Turn it off with: {undo}",
@@ -929,7 +942,14 @@ public static class Commands
         switch (eventName)
         {
             case "SessionStart":
-                SessionGates.Clear(ctx.Home, conversationId);
+                // Preserve a fresh unclaimed gate written by `rtfc listen` just before wakeup in case App/IDE runs SessionStart on wake.
+                if (SessionGates.Read(ctx.Home, conversationId) is not { } startGate
+                    || !SessionGates.IsFreshUnclaimed(startGate, DateTimeOffset.UtcNow))
+                {
+                    SessionGates.Clear(ctx.Home, conversationId);
+                    AntigravityPushes.Clear(ctx.Home, conversationId);
+                }
+
                 SessionActivity.MarkIdle(ctx.Home, conversationId);
                 SessionNudges.Clear(ctx.Home, conversationId);
                 ctx.Out.WriteLine("{}");
@@ -943,8 +963,45 @@ public static class Commands
                 }
 
                 SessionActivity.MarkBusy(ctx.Home, conversationId);
+
+                // Claim any gate queued by `rtfc listen` for this wakeup turn and inject off-argv <rtfc_push> payloads over stdout.
+                var currentGate = SessionGates.Read(ctx.Home, conversationId);
+                var wasUnclaimed = currentGate is { Claimed: false };
+                if (wasUnclaimed)
+                {
+                    currentGate = currentGate! with { Claimed = true };
+                    SessionGates.Write(ctx.Home, conversationId, currentGate);
+                }
+
+                var pushedPayloads = AntigravityPushes.DequeueAll(ctx.Home, conversationId);
+                if (pushedPayloads.Count > 0)
+                {
+                    var shownIds = new HashSet<string>(StringComparer.Ordinal);
+                    var steps = new JsonArray();
+                    foreach (var queued in pushedPayloads)
+                    {
+                        if (queued.Id.Length > 0 && shownIds.Add(queued.Id))
+                        {
+                            await NoteShownAsync(ctx, conversationId, queued.Id).ConfigureAwait(false);
+                        }
+
+                        steps.Add((JsonNode)new JsonObject
+                        {
+                            ["systemMessage"] = new JsonObject { ["systemMessage"] = queued.Content },
+                        });
+                    }
+
+                    ctx.Out.WriteLine(new JsonObject { ["injectSteps"] = steps }.ToJsonString());
+                    return;
+                }
+
+                if (wasUnclaimed && !currentGate!.Mixed && currentGate.Id.Length > 0)
+                {
+                    await NoteShownAsync(ctx, conversationId, currentGate.Id).ConfigureAwait(false);
+                }
+
                 // While a pushed item's gate is active on this conversation (or its parent), skip the status-line nudge.
-                if (SessionGates.Read(ctx.Home, conversationId) is not null
+                if (currentGate is not null
                     || (parentId is not null && SessionGates.Read(ctx.Home, parentId) is not null))
                 {
                     ctx.Out.WriteLine("{}");
@@ -1058,23 +1115,23 @@ public static class Commands
                             switch (answer)
                             {
                                 case Answer.Accept:
-                                    SessionGates.Write(ctx.Home, conversationId, asked with { State = GateState.Accepted, Asked = true });
+                                    SessionGates.Write(ctx.Home, conversationId, asked with { State = GateState.Accepted, Asked = true, Claimed = true });
                                     await NoteDecisionAsync(ctx, asked, GateOutcome.Accepted).ConfigureAwait(false);
                                     break;
                                 case Answer.Decline:
-                                    SessionGates.Write(ctx.Home, conversationId, asked with { State = GateState.Declined, Asked = true });
+                                    SessionGates.Write(ctx.Home, conversationId, asked with { State = GateState.Declined, Asked = true, Claimed = true });
                                     await NoteDecisionAsync(ctx, asked, GateOutcome.Declined).ConfigureAwait(false);
                                     break;
                                 case Answer.NothingToDo:
-                                    SessionGates.Write(ctx.Home, conversationId, asked with { State = GateState.Declined, Asked = true });
+                                    SessionGates.Write(ctx.Home, conversationId, asked with { State = GateState.Declined, Asked = true, Claimed = true });
                                     await NoteDecisionAsync(ctx, asked, GateOutcome.NoAction).ConfigureAwait(false);
                                     break;
                                 case Answer.Later:
-                                    SessionGates.Write(ctx.Home, conversationId, asked with { State = GateState.Declined, Asked = true });
+                                    SessionGates.Write(ctx.Home, conversationId, asked with { State = GateState.Declined, Asked = true, Claimed = true });
                                     await NoteDecisionAsync(ctx, asked, GateOutcome.Later).ConfigureAwait(false);
                                     break;
                                 case Answer.Other when asked.Kind == InboxKind.Source && !asked.Asked:
-                                    SessionGates.Write(ctx.Home, conversationId, asked with { Asked = true });
+                                    SessionGates.Write(ctx.Home, conversationId, asked with { Asked = true, Claimed = true });
                                     break;
                             }
                         }
@@ -1099,13 +1156,23 @@ public static class Commands
                         return;
                     }
 
+                    var stopGate = SessionGates.Read(ctx.Home, conversationId);
+                    if (stopGate is not null && SessionGates.IsFreshUnclaimed(stopGate, DateTimeOffset.UtcNow))
+                    {
+                        // Queued mid-turn after this turn's PreInvocation(0) already ran: keep the gate and queued payload for the next turn.
+                        SessionActivity.MarkIdle(ctx.Home, conversationId);
+                        ctx.Out.WriteLine("{}");
+                        return;
+                    }
+
                     if (termination is null or "" or "NO_TOOL_CALL"
-                        && SessionGates.Read(ctx.Home, conversationId) is { Kind: InboxKind.Source, State: GateState.Pending, Asked: false, Id.Length: > 0 } quiet)
+                        && stopGate is { Claimed: true, Kind: InboxKind.Source, State: GateState.Pending, Asked: false, Id.Length: > 0 } quiet)
                     {
                         await NoteDecisionAsync(ctx, quiet, GateOutcome.NothingToDo).ConfigureAwait(false);
                     }
 
                     SessionGates.Clear(ctx.Home, conversationId);
+                    AntigravityPushes.Clear(ctx.Home, conversationId);
                     SessionActivity.MarkIdle(ctx.Home, conversationId);
                     ctx.Out.WriteLine("{}");
                     return;
@@ -1286,7 +1353,8 @@ public static class Commands
         {
             foreach (var outbound in new[] { "_send", "_inbox_reply" })
             {
-                if (toolName.EndsWith(outbound, StringComparison.OrdinalIgnoreCase))
+                if (toolName.Length > 4 + outbound.Length
+                    && toolName.EndsWith(outbound, StringComparison.OrdinalIgnoreCase))
                 {
                     var serverPart = toolName[4..^outbound.Length];
                     return string.Equals(serverPart, "rtfc", StringComparison.OrdinalIgnoreCase)

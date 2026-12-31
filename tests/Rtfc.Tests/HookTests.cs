@@ -606,6 +606,32 @@ public class HookTests
             var parsed = JsonNode.Parse(Hook(temp, ev).Output)!.AsObject();
             Assert.Equal(expected, parsed["decision"]?.GetValue<string>());
         }
+
+        // Eager/direct mcp_* tool names, including bare "mcp_send" / "mcp_inbox_reply" with no server segment (no crash).
+        foreach (var (toolName, expected) in new (string, string?)[]
+        {
+            ("mcp_rtfc_rtfc_send", "force_ask"),
+            ("mcp_rtfc_rtfc_inbox_reply", "force_ask"),
+            ("mcp_rtfc_send", "force_ask"),
+            ("mcp_rtfc_inbox_reply", "force_ask"),
+            ("mcp_rtfc_inbox_list", null),
+            ("mcp_other_send", null),
+            ("mcp_send", null),
+            ("mcp_inbox_reply", null),
+            ("mcp_", null),
+        })
+        {
+            var ev = AgyEvent("PreToolUse");
+            ev["toolCall"] = new JsonObject
+            {
+                ["id"] = "tc_eager",
+                ["name"] = toolName,
+                ["args"] = new JsonObject(),
+            };
+
+            var parsed = JsonNode.Parse(Hook(temp, ev).Output)!.AsObject();
+            Assert.Equal(expected, parsed["decision"]?.GetValue<string>());
+        }
     }
 
     [Fact]
@@ -970,5 +996,57 @@ public class HookTests
         Assert.Equal("{}", Hook(temp, AgyAskPre(Session, "Dismiss", "Keep")).Output.Trim());
         Hook(temp, AgyAskPost("Duration: 1s\nA1: Dismiss"));
         Assert.Equal(GateState.Accepted, SessionGates.Read(temp.Home, Session)!.State);
+    }
+
+    [Fact]
+    public void Antigravity_unclaimed_push_gate_survives_prior_turn_stop_and_session_start_then_claims_and_injects_on_next_turn()
+    {
+        using var temp = new TempHome();
+        var formatted = $"<rtfc_push id=\"{ItemId}\" from=\"jira\" kind=\"source\">\nPAY-42 updated\n</rtfc_push>";
+        var queuedFile = AntigravityPushes.Enqueue(temp.Home, Session, ItemId, formatted);
+        Assert.NotNull(queuedFile);
+        Assert.True(File.Exists(queuedFile));
+
+        var now = DateTimeOffset.UtcNow;
+        SessionGates.Write(temp.Home, Session, new SessionGate(ItemId, "jira", GateState.Pending, "source", Claimed: false, WrittenAtTicks: now.UtcTicks));
+
+        // Turn 1's Stop fires after `rtfc listen` queued the push for Turn 2: gate and queued payload must survive untouched.
+        var turn1Stop = AgyEvent("Stop");
+        turn1Stop["terminationReason"] = "NO_TOOL_CALL";
+        Assert.Equal("{}", Hook(temp, turn1Stop).Output.Trim());
+        Assert.Equal(false, SessionGates.Read(temp.Home, Session)?.Claimed);
+        Assert.True(File.Exists(queuedFile));
+
+        // Even if App/IDE runs SessionStart on wake, a fresh unclaimed gate and its queued payload still survive.
+        Assert.Equal("{}", Hook(temp, AgyEvent("SessionStart")).Output.Trim());
+        Assert.Equal(false, SessionGates.Read(temp.Home, Session)?.Claimed);
+        Assert.True(File.Exists(queuedFile));
+
+        // Turn 2's PreInvocation(0) claims the gate for this turn and injects the queued <rtfc_push> payload over stdout.
+        var turn2Pre = AgyEvent("PreInvocation");
+        turn2Pre["invocationNum"] = 0;
+        var preOut = JsonNode.Parse(Hook(temp, turn2Pre).Output)!.AsObject();
+        var injected = preOut["injectSteps"]![0]!["systemMessage"]!["systemMessage"]!.GetValue<string>();
+        Assert.Equal(formatted, injected);
+        Assert.Equal(true, SessionGates.Read(temp.Home, Session)?.Claimed);
+        Assert.False(File.Exists(queuedFile));
+
+        // Tools are hard-blocked during Turn 2 while the claimed gate is Pending.
+        var toolCall = AgyEvent("PreToolUse");
+        toolCall["toolCall"] = new JsonObject { ["id"] = "tc", ["name"] = "run_command", ["args"] = new JsonObject() };
+        Assert.Equal("deny", JsonNode.Parse(Hook(temp, toolCall).Output)!["decision"]!.GetValue<string>());
+
+        // Turn 2's Stop clears the claimed gate.
+        var turn2Stop = AgyEvent("Stop");
+        turn2Stop["terminationReason"] = "NO_TOOL_CALL";
+        Assert.Equal("{}", Hook(temp, turn2Stop).Output.Trim());
+        Assert.Null(SessionGates.Read(temp.Home, Session));
+
+        // An unclaimed gate older than UnclaimedTtl is cleaned up by Stop so abandoned files never linger indefinitely.
+        var staleFile = AntigravityPushes.Enqueue(temp.Home, Session, ItemId, formatted);
+        SessionGates.Write(temp.Home, Session, new SessionGate(ItemId, "jira", GateState.Pending, "source", Claimed: false, WrittenAtTicks: (now - TimeSpan.FromMinutes(15)).UtcTicks));
+        Assert.Equal("{}", Hook(temp, turn2Stop).Output.Trim());
+        Assert.Null(SessionGates.Read(temp.Home, Session));
+        Assert.False(File.Exists(staleFile));
     }
 }

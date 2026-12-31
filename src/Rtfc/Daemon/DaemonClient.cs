@@ -191,6 +191,14 @@ public sealed class DaemonClient : IDisposable
         await ThrowIfErrorAsync(response, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>For <c>rtfc listen</c>: waking the Antigravity conversation failed, so the push gives its attempt back and stays parked.</summary>
+    public async Task PushUnshownAsync(string id, string session, string? reason, CancellationToken cancellationToken)
+    {
+        using var content = JsonContent.Create(new UnshownRequest(session, reason), IpcJson.Default.UnshownRequest);
+        using var response = await _http.PostAsync(IpcRoutes.InboxUnshown(id), content, cancellationToken).ConfigureAwait(false);
+        await ThrowIfErrorAsync(response, cancellationToken).ConfigureAwait(false);
+    }
+
     public async Task<ManagementResult> RemoveAsync(string handle, CancellationToken cancellationToken)
     {
         using var response = await _http.PostAsync(IpcRoutes.ContactRemove(handle), content: null, cancellationToken).ConfigureAwait(false);

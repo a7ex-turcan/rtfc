@@ -305,6 +305,18 @@ public static class DaemonHost
             return Results.StatusCode(204);
         });
 
+        app.MapPost(IpcRoutes.Inbox + "/{id}/unshown", async Task<IResult> (string id, HttpContext context) =>
+        {
+            var request = await context.Request.ReadFromJsonAsync(IpcJson.Default.UnshownRequest, context.RequestAborted);
+            if (request is null || string.IsNullOrEmpty(request.Session))
+            {
+                return Results.Json(new IpcError("A JSON body with 'session' is required."), IpcJson.Default.IpcError, statusCode: 400);
+            }
+
+            node.PushDeliveryFailed(request.Session, id, request.Reason);
+            return Results.StatusCode(204);
+        });
+
         app.MapGet(IpcRoutes.Outbox, IResult () => Results.Json(node.ListOutbox(), IpcJson.Default.OutboxViewArray));
 
         app.MapPost(IpcRoutes.Away, async Task<IResult> (HttpContext context) =>

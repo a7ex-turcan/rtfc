@@ -10,11 +10,12 @@ public class AntigravityListenTests
 {
     private const string ConvA = "85221dc1-6966-44b4-99fd-f4556a7e62fa";
     private const string ConvB = "11111111-2222-3333-4444-555555555555";
+    private const string ConvC = "22222222-3333-4444-5555-666666666666";
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     [Fact]
-    public async Task Listener_registers_antigravity_session_opens_gate_before_delivering_push_and_auto_command_targets_it()
+    public async Task Listener_delivers_large_push_off_argv_via_pre_invocation_claims_gate_and_auto_command_targets_it()
     {
         using var alexHome = new TempHome();
         using var sashaHome = new TempHome();
@@ -40,7 +41,7 @@ public class AntigravityListenTests
             var projectDir = Directory.CreateDirectory(Path.Combine(alexHome.Home.Root, "payments-api")).FullName;
             Directory.CreateDirectory(Path.Combine(projectDir, ".git"));
 
-            var delivered = new TaskCompletionSource<(string ConversationId, string Content, SessionGate? GateAtDelivery)>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var delivered = new TaskCompletionSource<(string ConversationId, string WakeupArg, SessionGate? GateAtDelivery)>(TaskCreationOptions.RunContinuationsAsynchronously);
             using var stopListener = CancellationTokenSource.CreateLinkedTokenSource(Ct);
             var listenOut = new StringWriter();
             var listenErr = new StringWriter();
@@ -52,7 +53,7 @@ public class AntigravityListenTests
                 environment: name => name == "ANTIGRAVITY_CONVERSATION_ID" ? ConvA : null,
                 deliver: (convId, content, _) =>
                 {
-                    // Gate MUST already be Pending on disk before agentapi is invoked.
+                    // Gate MUST already be Pending (and unclaimed) on disk before agentapi is invoked.
                     var gateOnDisk = SessionGates.Read(alexHome.Home, convId);
                     delivered.TrySetResult((convId, content, gateOnDisk));
                     return Task.FromResult<(bool, string?)>((true, null));
@@ -82,23 +83,37 @@ public class AntigravityListenTests
                 Environment.SetEnvironmentVariable("CLAUDE_CODE_SESSION_ID", prevClaudeSession);
             }
 
-            // Sasha sends a message -> pushed live to Alex's Antigravity listener!
-            var sent = await sashaClient.SendAsync("alex", "Please check RetryPolicy.cs", leave: false, Ct);
+            // Sasha sends a 45 KB message (> Windows's 32,767-char argv limit) -> off-argv delivery keeps wakeup short & content-free!
+            var largeBody = "Please check RetryPolicy.cs: " + new string('x', 45_000);
+            var sent = await sashaClient.SendAsync("alex", largeBody, leave: false, Ct);
             Assert.Equal(SendStatus.Delivered, sent.Status);
 
             var push = await delivered.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
             Assert.Equal(ConvA, push.ConversationId);
             Assert.NotNull(push.GateAtDelivery);
-            Assert.Equal((sent.MessageId, "sasha", GateState.Pending), (push.GateAtDelivery!.Id, push.GateAtDelivery.From, push.GateAtDelivery.State));
-            Assert.Contains("<rtfc_push ", push.Content);
-            Assert.Contains("ask_question", push.Content);
-            Assert.Contains("Please check RetryPolicy.cs", push.Content);
+            Assert.Equal((sent.MessageId, "sasha", GateState.Pending, false), (push.GateAtDelivery!.Id, push.GateAtDelivery.From, push.GateAtDelivery.State, push.GateAtDelivery.Claimed));
+            Assert.True(push.WakeupArg.Length < 120, $"Expected short content-free wakeup notice, got {push.WakeupArg.Length} chars.");
+            Assert.Contains(sent.MessageId!, push.WakeupArg);
+            Assert.DoesNotContain("RetryPolicy.cs", push.WakeupArg);
+            Assert.DoesNotContain("sasha", push.WakeupArg);
 
-            await WaitUntilAsync(async () =>
+            // Antigravity wakes up and runs PreInvocation(0) -> claims gate, notifies daemon PushShown, and injects full 45 KB <rtfc_push> on stdout.
+            var preWake = new JsonObject
             {
-                var msg = await alexClient.OpenAsync(sent.MessageId!, Ct);
-                return msg?.Note?.Contains("Antigravity session", StringComparison.Ordinal) == true;
-            }, "Antigravity sent note recorded");
+                ["conversationId"] = ConvA,
+                ["hookEventName"] = "PreInvocation",
+                ["invocationNum"] = 0,
+            };
+            var preOut = new StringWriter();
+            Assert.Equal(0, EntryPoint.Run(["hook"], preOut, new StringWriter(), alexHome.Home, new StringReader(preWake.ToJsonString())));
+            var injected = JsonNode.Parse(preOut.ToString())!["injectSteps"]![0]!["systemMessage"]!["systemMessage"]!.GetValue<string>();
+            Assert.Contains("<rtfc_push ", injected);
+            Assert.Contains("ask_question", injected);
+            Assert.Contains(largeBody, injected);
+            Assert.True(SessionGates.Read(alexHome.Home, ConvA)!.Claimed);
+
+            var openedAfterShown = await alexClient.OpenAsync(sent.MessageId!, Ct);
+            Assert.Contains("Antigravity session", openedAfterShown!.Note);
 
             // User clicks Accept in Antigravity -> PostToolUse hook updates gate and tells daemon.
             var postAccept = new JsonObject
@@ -127,7 +142,7 @@ public class AntigravityListenTests
     }
 
     [Fact]
-    public async Task Replacing_listener_exits_cleanly_multiple_listeners_require_session_flag_and_failed_delivery_clears_gate()
+    public async Task Replacing_listener_exits_cleanly_transient_failure_recovers_and_closed_conversation_stops_listener()
     {
         using var alexHome = new TempHome();
         using var sashaHome = new TempHome();
@@ -171,12 +186,28 @@ public class AntigravityListenTests
             Assert.Equal(0, await firstTask.WaitAsync(TimeSpan.FromSeconds(5), Ct));
             Assert.Contains("replaced by a newer listener", firstErr.ToString());
 
-            // Start a listener for ConvB whose agentapi delivery will fail when pushed to.
+            // Start ConvB listener: first message fails both initial + 1 retry (transient), second message succeeds, then conversation closes.
+            var convBAttempts = 0;
+            var convBGone = 0;
+            var secondDelivered = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
             var convBErr = new StringWriter();
             var second = new AntigravityListener(
                 alexHome.Home, new StringWriter(), convBErr, projectDir,
                 environment: name => name == "ANTIGRAVITY_CONVERSATION_ID" ? ConvB : null,
-                deliver: (_, _, _) => Task.FromResult<(bool, string?)>((false, "server closed")));
+                deliver: (_, wakeup, _) =>
+                {
+                    var attempt = Interlocked.Increment(ref convBAttempts);
+                    if (attempt <= 2)
+                    {
+                        return Task.FromResult<(bool, string?)>((false, "temporary rpc timeout"));
+                    }
+
+                    secondDelivered.TrySetResult(wakeup);
+                    return Task.FromResult<(bool, string?)>((true, null));
+                },
+                checkConversation: (_, _) => Task.FromResult(Volatile.Read(ref convBGone) == 1 ? ConversationHealth.Gone : ConversationHealth.Alive),
+                deliveryRetryDelay: TimeSpan.FromMilliseconds(20),
+                livenessInterval: TimeSpan.FromMilliseconds(50));
             var secondTask = Task.Run(() => second.RunAsync(stopAll.Token), Ct);
             await WaitUntilAsync(async () => (await alexClient.OpenSessionsAsync(Ct)).Length == 2, "two sessions registered");
 
@@ -189,20 +220,64 @@ public class AntigravityListenTests
                 Assert.Equal(1, await Commands.AutoAsync(new CommandContext(alexHome.Home, new StringWriter(), errOut, Ct), ["sasha", "session"]));
                 Assert.Contains("2 Antigravity sessions", errOut.ToString());
 
-                // Explicit --session targets ConvB cleanly.
-                Assert.Equal(0, await Commands.AutoAsync(new CommandContext(alexHome.Home, new StringWriter(), new StringWriter(), Ct), ["sasha", "session", "--session", ConvB]));
+                // Explicit --session with an unopened id warns clearly that no session is currently listening under that id.
+                var unopenedOut = new StringWriter();
+                Assert.Equal(0, await Commands.AutoAsync(new CommandContext(alexHome.Home, unopenedOut, new StringWriter(), Ct), ["sasha", "session", "--session", "unopened-session-999"]));
+                Assert.Contains("no session with id unopened-session-999 is currently listening", unopenedOut.ToString());
+
+                // Explicit --session matching an open Antigravity session reports the Antigravity host and project.
+                var openOut = new StringWriter();
+                Assert.Equal(0, await Commands.AutoAsync(new CommandContext(alexHome.Home, openOut, new StringWriter(), Ct), ["sasha", "session", "--session", ConvB]));
+                Assert.Contains($"Antigravity session {ConvB} (api)", openOut.ToString());
             }
             finally
             {
                 Environment.SetEnvironmentVariable("CLAUDE_CODE_SESSION_ID", prevClaudeSession);
             }
 
-            // Sending to ConvB triggers failed delivery -> unshown gate is cleared and ConvB listener exits 1, leaving message parked.
-            var sent = await sashaClient.SendAsync("alex", "hello ConvB", leave: false, Ct);
-            Assert.Equal(SendStatus.Delivered, sent.Status);
-            Assert.Equal(1, await secondTask.WaitAsync(TimeSpan.FromSeconds(10), Ct));
+            // Message 1 fails twice (initial + retry): gate and queued push file are cleaned up, note records failure, and listener STAYS ALIVE.
+            var sent1 = await sashaClient.SendAsync("alex", "hello ConvB 1", leave: false, Ct);
+            Assert.Equal(SendStatus.Delivered, sent1.Status);
+            await WaitUntilAsync(() => Task.FromResult(Volatile.Read(ref convBAttempts) == 2), "initial + 1 retry attempted");
+            await WaitUntilAsync(async () =>
+            {
+                var msg = await alexClient.OpenAsync(sent1.MessageId!, Ct);
+                return msg?.Note?.Contains("temporary rpc timeout", StringComparison.Ordinal) == true;
+            }, "transient failure note recorded");
+            Assert.False(secondTask.IsCompleted);
             Assert.Null(SessionGates.Read(alexHome.Home, ConvB));
-            Assert.False(SessionActivity.IsBusy(alexHome.Home, ConvB, DateTimeOffset.UtcNow));
+            Assert.False(Directory.Exists(Path.Combine(alexHome.Home.PushesDirectory, ConvB)));
+
+            // Message 2 arrives right afterwards and succeeds immediately on the surviving ConvB listener.
+            var sentAfterRetry = await sashaClient.SendAsync("alex", "hello ConvB 2", leave: false, Ct);
+            Assert.Equal(SendStatus.Delivered, sentAfterRetry.Status);
+            var recoveredWakeup = await secondDelivered.Task.WaitAsync(TimeSpan.FromSeconds(5), Ct);
+            Assert.Contains(sentAfterRetry.MessageId!, recoveredWakeup);
+
+            // Verify ConversationHealth.Gone stops the listener cleanly (exit 0).
+            Interlocked.Exchange(ref convBGone, 1);
+            Assert.Equal(0, await secondTask.WaitAsync(TimeSpan.FromSeconds(5), Ct));
+            Assert.Contains("no longer active (Gone)", convBErr.ToString());
+
+            // A listener whose conversation is gone at delivery time ("trajectory not found") exits 1 immediately without retrying.
+            var convCAttempts = 0;
+            var third = new AntigravityListener(
+                alexHome.Home, new StringWriter(), new StringWriter(), projectDir,
+                environment: name => name == "ANTIGRAVITY_CONVERSATION_ID" ? ConvC : null,
+                deliver: (_, _, _) =>
+                {
+                    Interlocked.Increment(ref convCAttempts);
+                    return Task.FromResult<(bool, string?)>((false, "rpc error: code = NotFound desc = trajectory not found"));
+                });
+            var thirdTask = Task.Run(() => third.RunAsync(stopAll.Token), Ct);
+            await WaitUntilAsync(async () => (await alexClient.OpenSessionsAsync(Ct)).Any(s => s.Session == ConvC), "ConvC registered");
+            await Commands.AutoAsync(new CommandContext(alexHome.Home, new StringWriter(), new StringWriter(), Ct), ["sasha", "session", "--session", ConvC]);
+
+            var sent2 = await sashaClient.SendAsync("alex", "hello ConvC", leave: false, Ct);
+            Assert.Equal(SendStatus.Delivered, sent2.Status);
+            Assert.Equal(1, await thirdTask.WaitAsync(TimeSpan.FromSeconds(10), Ct));
+            Assert.Equal(1, Volatile.Read(ref convCAttempts));
+            Assert.Null(SessionGates.Read(alexHome.Home, ConvC));
 
             await stopAll.CancelAsync();
             await replacementTask.WaitAsync(TimeSpan.FromSeconds(5), Ct);
