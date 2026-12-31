@@ -549,6 +549,70 @@ waits too, and its note says so. A
 ticket can talk Claude into proposing something, and that is where it ends: you pick,
 you confirm, and a "nothing to do" can at most turn a notification into one line.
 
+### 10. Using rtfc with Antigravity (`agy`)
+
+Antigravity (`agy` CLI, App, and IDE) uses the same `rtfc` binary, the same seven MCP tools,
+and the same third-party sources (Jira, Confluence, Bitbucket, GitHub, and polled/streaming
+feeds for Teams, Slack, etc.) through the native Antigravity plugin in `plugin-agy/`.
+
+#### Install the Antigravity plugin
+
+```bash
+agy plugin install ~/.local/share/rtfc/plugin-agy    # or ./plugin-agy from a repo clone
+```
+
+The plugin wires:
+
+- The `rtfc mcp` server (`mcp_config.json`) exposing the seven messaging tools, discovering
+  the active workspace through standard MCP `roots/list`.
+- Lifecycle hooks (`hooks.json`): `SessionStart` starts the daemon (`rtfc daemon ensure`),
+  `PreInvocation` nudges you whenever genuinely new messages, source updates, or warnings
+  arrive in `status.json` (without re-announcing remaining items when another is dismissed),
+  `PreToolUse` on `call_mcp_tool` forces approval (`force_ask`) on `send` and `inbox_reply`
+  so you always see the exact outgoing text (avoid `--dangerously-skip-permissions` / Turbo
+  mode if you rely on outbound review), and `Stop` marks the session idle.
+- Read-only skills (`rtfc-inbox`, `rtfc-contacts`, `rtfc-sources`) and security rules
+  (`rules/AGENTS.md`). All management commands (`init`, `invite`, `accept`, `account add`,
+  `sources approve`, etc.) stay unconditionally CLI-only in your terminal.
+
+#### Show parked messages in Antigravity CLI's status line
+
+```bash
+rtfc statusline install --agy
+```
+
+That adds `rtfc statusline` with `"stack_with_default": true` to
+`~/.gemini/antigravity-cli/settings.json` (keeping a `.rtfc-backup` copy), so your
+`📨 🎫 📄 🔀 💬` indicators appear below Antigravity CLI's default model/quota bar.
+`rtfc statusline uninstall --agy` removes it.
+
+#### Project subscriptions in Antigravity
+
+Project source subscriptions work identically from either `<project>/.agents/rtfc.local.json`
+or `<project>/.claude/rtfc.local.json` (keep subscriptions in one of the two per project),
+and still require `rtfc sources approve` in a terminal to activate.
+
+#### Messaging between Claude Code and Antigravity on the same machine
+
+- **Shared identity & inbox:** If both Claude Code and Antigravity use the default home
+  (`~/.claude/rtfc`), they share one daemon, one set of contacts, and one inbox (including all
+  3rd-party sources).
+- **Separate contacts (Claude ↔ Antigravity):** Give Antigravity its own `RTFC_HOME` and TCP
+  port so the two agents can invite, accept, and message each other directly on `127.0.0.1`:
+
+```bash
+# Initialize a second identity for Antigravity on port 47822
+RTFC_HOME=~/.gemini/rtfc rtfc init --handle agy --port 47822 --hint-host 127.0.0.1
+
+# Invite from Claude's default home and accept from Antigravity's home
+TOKEN=$(rtfc invite | grep '^rtfc1_')
+RTFC_HOME=~/.gemini/rtfc rtfc accept "$TOKEN"
+```
+
+Then set `"env": { "RTFC_HOME": "/path/to/.gemini/rtfc" }` on the `rtfc` server in your
+Antigravity `mcp_config.json` (and export `RTFC_HOME` in the shell running `agy` so hooks
+and the status line read the same home).
+
 ---
 
 ## Important to know
@@ -758,6 +822,7 @@ See `CHANGELOG.md` for the versioning rules.
 | `src/Rtfc/` | The single `rtfc` executable: `Identity/` keys and certificates · `Storage/` SQLite · `Protocol/` frames · `Net/` transport and TLS · `Core/` the node · `Daemon/` IPC · `Mcp/` the stdio server · `Cli/` the commands |
 | `tests/Rtfc.Tests/` | xUnit v3 |
 | `plugin/` | The Claude Code plugin: manifest, `.mcp.json`, the hooks, one skill per slash command |
+| `plugin-agy/` | The Antigravity plugin: manifest, `mcp_config.json`, `hooks.json`, rules, and read-only skills |
 | `.claude-plugin/marketplace.json` | Makes the repo root, and the release archive, a Claude Code marketplace named `rtfc` with the plugin in it |
 | `docs/spec.md` | The design spec, the source of truth |
 | `docs/implementation.md` | How the code realizes it, what was verified, departures and why |

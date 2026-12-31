@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Microsoft.Extensions.Logging;
@@ -1030,11 +1031,13 @@ public sealed partial class Node : IAsyncDisposable
     /// <summary>The shared inbox under <c>global</c>, and messages addressed to a project under that project's root key (spec §11).</summary>
     public StatusSnapshot Status()
     {
-        var parked = _db.ListMessages(null).Where(m => NeedsAttention(m) && m.Kind != InboxKind.Source).ToList();
+        var attention = _db.ListMessages(null).Where(NeedsAttention).ToList();
+        var parked = attention.Where(m => m.Kind != InboxKind.Source).ToList();
+        var sourceItems = attention.Where(m => m.Kind == InboxKind.Source).ToList();
         var handles = _db.ListContacts().ToDictionary(c => c.PersonId, c => c.Handle);
         var projects = _db.ListProjects().ToDictionary(p => p.Id);
         var shared = parked.Where(m => ProjectIdOf(m, projects) is null).ToList();
-        var pending = _db.ListSubscriptions().Where(s => s.Status == SubscriptionStatus.PendingApproval).GroupBy(s => s.ProjectId).ToDictionary(g => g.Key, g => g.Count());
+        var pending = _db.ListSubscriptions().Where(s => s.Status == SubscriptionStatus.PendingApproval).GroupBy(s => s.ProjectId).ToDictionary(g => g.Key, g => g.ToList());
         var notShowing = ProjectsNotShowingPushes();
         var failingSources = FailingSources();
         var heldBackSources = HeldBackSources();
@@ -1042,24 +1045,79 @@ public sealed partial class Node : IAsyncDisposable
         foreach (var project in projects.Values)
         {
             var messages = parked.Where(m => ProjectIdOf(m, projects) == project.Id).ToList();
+            var projectSources = sourceItems.Where(m => m.ProjectId == project.Id).ToList();
             var tickets = _db.CountSourceItems(project.Id, "jira:");
             var reviews = _db.CountSourceItems(project.Id, "bitbucket:") + _db.CountSourceItems(project.Id, "github:");
             var pages = _db.CountSourceItems(project.Id, "confluence:");
             var feeds = _db.CountSourceItems(project.Id, Sources.FeedAdapter.TypeName + ":");
-            var waiting = pending.GetValueOrDefault(project.Id);
+            var waitingSubs = pending.GetValueOrDefault(project.Id);
+            var waiting = waitingSubs?.Count ?? 0;
             var deaf = notShowing.Contains(project.Id);
             var failing = failingSources.GetValueOrDefault(project.Id);
             var heldBack = heldBackSources.GetValueOrDefault(project.Id);
             if (messages.Count > 0 || tickets > 0 || reviews > 0 || pages > 0 || feeds > 0 || waiting > 0 || deaf || failing is not null || heldBack is not null)
             {
+                var tokens = new List<string>();
+                foreach (var m in messages)
+                {
+                    tokens.Add("m:" + m.Id);
+                }
+
+                foreach (var s in projectSources)
+                {
+                    tokens.Add(SourceAttentionToken(s));
+                }
+
+                if (waitingSubs is not null)
+                {
+                    foreach (var sub in waitingSubs)
+                    {
+                        var hash = sub.ConfigHash.Length > 8 ? sub.ConfigHash[..8] : sub.ConfigHash;
+                        tokens.Add($"w:pending:{sub.Id}:{hash}");
+                    }
+                }
+
+                if (deaf)
+                {
+                    tokens.Add("w:pushes_not_showing");
+                }
+
+                if (failing is not null)
+                {
+                    foreach (var account in failing)
+                    {
+                        tokens.Add("w:failing:" + account);
+                    }
+                }
+
+                if (heldBack is not null)
+                {
+                    foreach (var account in heldBack)
+                    {
+                        tokens.Add("w:held:" + account);
+                    }
+                }
+
                 perProject[project.RootPath] = new ProjectStatus(
                     project.Name, messages.Count, [.. messages.Select(m => FromLabel(m, handles)).Distinct()], reviews, tickets, waiting, pages, deaf ? true : null, feeds,
-                    failing, heldBack);
+                    failing, heldBack, tokens.Count > 0 ? [.. tokens] : null);
             }
         }
 
+        string[]? globalTokens = shared.Count > 0 ? [.. shared.Select(m => "m:" + m.Id)] : null;
         return new StatusSnapshot(
-            new StatusGlobal(shared.Count, [.. shared.Select(m => FromLabel(m, handles)).Distinct()], _db.CountOutbox(OutboxState.Pending)), perProject, IsAway);
+            new StatusGlobal(shared.Count, [.. shared.Select(m => FromLabel(m, handles)).Distinct()], _db.CountOutbox(OutboxState.Pending), globalTokens), perProject, IsAway);
+    }
+
+    private static string SourceAttentionToken(InboxMessage item)
+    {
+        if (NewestEventId(item) is not { Length: > 0 } newest)
+        {
+            return "s:" + item.Id;
+        }
+
+        var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(newest)))[..12];
+        return $"s:{item.Id}:{hash}";
     }
 
     private void WriteStatus()

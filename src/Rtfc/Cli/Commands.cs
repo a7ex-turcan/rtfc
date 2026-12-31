@@ -634,7 +634,7 @@ public static class Commands
     /// </summary>
     public static int Statusline(CommandContext ctx, TextReader stdin, bool stdinRedirected)
     {
-        // Claude Code passes session JSON on stdin, with the directory the session runs in.
+        // Claude Code and Antigravity CLI pass session JSON on stdin, with the directory the session runs in.
         var directory = stdinRedirected ? SessionDirectory(stdin.ReadToEnd()) : null;
 
         var status = StatusFile.Read(ctx.Home.StatusPath);
@@ -643,11 +643,27 @@ public static class Commands
             return 0;
         }
 
+        var segments = StatusSegments(status, directory, includeGlobalState: true);
+        if (segments.Count > 0)
+        {
+            ctx.Out.WriteLine(string.Join("  ", segments));
+        }
+
+        return 0;
+    }
+
+    /// <summary>
+    /// Formats <see cref="StatusSnapshot"/> into status-line segments for <paramref name="directory"/> (a normalized key from
+    /// <see cref="ProjectPaths.Key"/>). When <paramref name="includeGlobalState"/> is false (used by the Antigravity
+    /// <c>PreInvocation</c> nudge), only inbound waiting items and warnings are included, never <c>💤 away</c> or <c>📤 pending</c>.
+    /// </summary>
+    private static List<string> StatusSegments(StatusSnapshot status, string? directory, bool includeGlobalState)
+    {
         var projects = status.Projects ?? [];
         var here = directory is null ? null : projects.Keys.Where(root => ProjectPaths.Contains(root, directory)).MaxBy(root => root.Length);
 
         var segments = new List<string>();
-        if (status.Away)
+        if (includeGlobalState && status.Away)
         {
             segments.Add("💤 away");
         }
@@ -707,47 +723,46 @@ public static class Commands
             }
         }
 
-        if (status.Global.Pending > 0)
+        if (includeGlobalState && status.Global.Pending > 0)
         {
             segments.Add($"📤 {status.Global.Pending.ToString(CultureInfo.InvariantCulture)}");
         }
 
-        if (segments.Count > 0)
-        {
-            ctx.Out.WriteLine(string.Join("  ", segments));
-        }
-
-        return 0;
+        return segments;
     }
 
     /// <summary>
-    /// <c>rtfc statusline install [--replace]</c> and <c>uninstall</c>, with <c>--settings &lt;file&gt;</c> for another settings file (spec
-    /// §11): the setting step 4 of the README used to leave to the user's own JSON editing, which a new contact skipped and then saw no
-    /// icon. Claude Code shows one status line, so somebody else's is never overwritten without <c>--replace</c>.
+    /// <c>rtfc statusline install [--agy] [--replace]</c> and <c>uninstall [--agy]</c>, with <c>--settings &lt;file&gt;</c> for another settings file (spec
+    /// §11): writes the <c>statusLine</c> setting for Claude Code (default) or Antigravity CLI (<c>--agy</c>). Neither host shows more than one
+    /// status line, so somebody else's is never overwritten without <c>--replace</c>.
     /// </summary>
     public static int StatuslineSetup(CommandContext ctx, IReadOnlyList<string> args)
     {
-        var line = new CommandLine(args, "replace");
-        var path = line.Value("settings") ?? StatuslineSettings.DefaultPath();
+        var line = new CommandLine(args, "replace", "agy");
+        var target = line.Flag("agy") ? StatuslineSettings.Target.Antigravity : StatuslineSettings.Target.Claude;
+        var path = line.Value("settings") ?? StatuslineSettings.DefaultPath(target);
         if (line.Positionals is not ([_]))
         {
-            ctx.Error.WriteLine("usage: rtfc statusline install [--replace] [--settings <file>] | uninstall [--settings <file>]");
+            ctx.Error.WriteLine("usage: rtfc statusline install [--agy] [--replace] [--settings <file>] | uninstall [--agy] [--settings <file>]");
             return 2;
         }
 
         var install = line.Positionals[0] == "install";
-        var result = install ? StatuslineSettings.Install(path, line.Flag("replace")) : StatuslineSettings.Uninstall(path);
+        var result = install ? StatuslineSettings.Install(path, line.Flag("replace"), target) : StatuslineSettings.Uninstall(path);
+        var host = target == StatuslineSettings.Target.Antigravity ? "Antigravity CLI" : "Claude Code";
         switch (result.Outcome)
         {
             case StatuslineSettings.Outcome.Installed:
-                ctx.Out.WriteLine($"Added the rtfc status line to {path}: `{StatuslineSettings.Command}`, refreshed every {StatuslineSettings.RefreshSeconds} seconds.");
+                ctx.Out.WriteLine(target == StatuslineSettings.Target.Antigravity
+                    ? $"Added the rtfc status line to {path}: `{StatuslineSettings.Command}`, stacked below Antigravity CLI's default bar."
+                    : $"Added the rtfc status line to {path}: `{StatuslineSettings.Command}`, refreshed every {StatuslineSettings.RefreshSeconds} seconds.");
                 if (result.Existing is not null)
                 {
                     ctx.Out.WriteLine($"It replaced: {result.Existing}");
                     ctx.Out.WriteLine($"The settings as they were are in {StatuslineSettings.BackupPath(path)}.");
                 }
 
-                ctx.Out.WriteLine("It shows 📨 1 · <who> while a message waits, and nothing otherwise. Start a new Claude Code session to see it.");
+                ctx.Out.WriteLine($"It shows 📨 1 · <who> while a message waits, and nothing otherwise. Start a new {host} session to see it.");
                 return 0;
 
             case StatuslineSettings.Outcome.AlreadyInstalled:
@@ -770,8 +785,8 @@ public static class Commands
 
             case StatuslineSettings.Outcome.OtherStatusLine when install:
                 ctx.Error.WriteLine($"{path} already has a status line: {result.Existing}");
-                ctx.Error.WriteLine("Claude Code shows only one. If that is a script of yours, have it run `rtfc statusline` and append its output;");
-                ctx.Error.WriteLine("or run `rtfc statusline install --replace` to show rtfc's instead.");
+                ctx.Error.WriteLine($"{host} shows only one. If that is a script of yours, have it run `rtfc statusline` and append its output;");
+                ctx.Error.WriteLine($"or run `rtfc statusline install{(target == StatuslineSettings.Target.Antigravity ? " --agy" : "")} --replace` to show rtfc's instead.");
                 return 1;
 
             case StatuslineSettings.Outcome.OtherStatusLine:
@@ -821,127 +836,335 @@ public static class Commands
         using (document)
         {
             var root = document.RootElement;
-            var session = StringProperty(root, "session_id");
-            if (session is null || SessionGates.PathFor(ctx.Home, session) is null)
+            if (StringProperty(root, "session_id") is { } session && SessionGates.PathFor(ctx.Home, session) is not null)
             {
-                return 0;
+                await HandleClaudeHookAsync(ctx, root, session).ConfigureAwait(false);
             }
-
-            switch (StringProperty(root, "hook_event_name"))
+            else if (StringProperty(root, "conversationId") is { } conversationId
+                && StringProperty(root, "hookEventName") is { } agyEvent
+                && SessionGates.PathFor(ctx.Home, conversationId) is not null)
             {
-                case "UserPromptSubmit":
-                    {
-                        // Every prompt, typed or pushed, starts or joins a turn: pushes wait until it is over (spec §7.3).
-                        var prompted = PushedMessage(StringProperty(root, "prompt"));
-                        var open = prompted is not null && SessionActivity.InTurn(ctx.Home, session) ? SessionGates.Read(ctx.Home, session) : null;
-                        SessionActivity.MarkBusy(ctx.Home, session);
-                        if (prompted is { } pushed)
-                        {
-                            // A second item in a turn still going: which item an answer is about can no longer be told, so the gate
-                            // reports none and shuts again until the user accepts what is in front of them now (spec §10.4).
-                            var gate = open is not null && (open.Mixed || open.Id != pushed.Id)
-                                ? new SessionGate("", "", GateState.Pending, open.Kind == InboxKind.Source || pushed.Kind == InboxKind.Source ? InboxKind.Source : InboxKind.Person, Mixed: true)
-                                : new SessionGate(pushed.Id, pushed.From, GateState.Pending, pushed.Kind);
-                            SessionGates.Write(ctx.Home, session, gate);
-                            await NoteShownAsync(ctx, session, pushed.Id).ConfigureAwait(false);
-                        }
-
-                        break;
-                    }
-
-                case "PreToolUse":
-                    if (StringProperty(root, "tool_name") == "AskUserQuestion")
-                    {
-                        // The user may take hours to answer, and nothing renews the busy mark meanwhile (spec §7.3).
-                        SessionActivity.MarkAsking(ctx.Home, session);
-                    }
-                    else if (SessionGates.Read(ctx.Home, session) is { State: not GateState.Accepted } gate)
-                    {
-                        ctx.Out.WriteLine(Deny(gate));
-                    }
-
-                    break;
-
-                case "PostToolUse":
-                    if (StringProperty(root, "tool_name") == "AskUserQuestion")
-                    {
-                        SessionActivity.MarkBusy(ctx.Home, session);
-                    }
-
-                    if (StringProperty(root, "tool_name") == "AskUserQuestion" && SessionGates.Read(ctx.Home, session) is { } asked)
-                    {
-                        var answer = Decision(root, asked.Kind);
-                        if (asked.State == GateState.Pending)
-                        {
-                            switch (answer)
-                            {
-                                case Answer.Accept:
-                                    SessionGates.Write(ctx.Home, session, asked with { State = GateState.Accepted, Asked = true });
-                                    await NoteDecisionAsync(ctx, asked, GateOutcome.Accepted).ConfigureAwait(false);
-                                    break;
-                                case Answer.Decline:
-                                    SessionGates.Write(ctx.Home, session, asked with { State = GateState.Declined, Asked = true });
-                                    await NoteDecisionAsync(ctx, asked, GateOutcome.Declined).ConfigureAwait(false);
-                                    break;
-                                case Answer.NothingToDo:
-                                    // The user said so: the item is dismissed. The gate shuts for the turn, as for a decline.
-                                    SessionGates.Write(ctx.Home, session, asked with { State = GateState.Declined, Asked = true });
-                                    await NoteDecisionAsync(ctx, asked, GateOutcome.NoAction).ConfigureAwait(false);
-                                    break;
-                                case Answer.Later:
-                                    SessionGates.Write(ctx.Home, session, asked with { State = GateState.Declined, Asked = true });
-                                    await NoteDecisionAsync(ctx, asked, GateOutcome.Later).ConfigureAwait(false);
-                                    break;
-                                case Answer.Other when asked.Kind == InboxKind.Source && !asked.Asked:
-                                    // The user picked an action for a source item; the Accept/Decline question comes next.
-                                    SessionGates.Write(ctx.Home, session, asked with { Asked = true });
-                                    break;
-                            }
-                        }
-                        else if (asked is { State: GateState.Accepted, Kind: InboxKind.Source } && answer is Answer.Dismiss or Answer.Keep)
-                        {
-                            // The accepted action is done and the user said what becomes of the item; the gate stays open.
-                            await NoteDecisionAsync(ctx, asked, answer == Answer.Dismiss ? GateOutcome.Dismissed : GateOutcome.Kept).ConfigureAwait(false);
-                        }
-                    }
-
-                    break;
-
-                case "Stop":
-                    // A source item's turn that ended without a question found nothing to do (spec §10.4): the daemon dismisses it.
-                    if (SessionGates.Read(ctx.Home, session) is { Kind: InboxKind.Source, State: GateState.Pending, Asked: false, Id.Length: > 0 } quiet)
-                    {
-                        await NoteDecisionAsync(ctx, quiet, GateOutcome.NothingToDo).ConfigureAwait(false);
-                    }
-
-                    SessionGates.Clear(ctx.Home, session);
-                    SessionActivity.MarkIdle(ctx.Home, session);
-                    break;
-
-                case "SessionStart":
-                case "SessionEnd":
-                    SessionGates.Clear(ctx.Home, session);
-                    SessionActivity.MarkIdle(ctx.Home, session);
-                    break;
-
-                case "StopFailure":
-                    // The turn ended on an API error. The gate stays shut until a turn ends properly; the session is idle all the same.
-                    SessionActivity.MarkIdle(ctx.Home, session);
-                    break;
-
-                case "Notification":
-                    // Claude Code waiting for the user's next prompt: the only sign that a turn the user interrupted is over.
-                    if (StringProperty(root, "notification_type") == "idle_prompt"
-                        || (StringProperty(root, "message") ?? "").Contains("waiting for your input", StringComparison.OrdinalIgnoreCase))
-                    {
-                        SessionActivity.MarkIdle(ctx.Home, session);
-                    }
-
-                    break;
+                HandleAntigravityHook(ctx, root, conversationId, agyEvent);
             }
         }
 
         return 0;
+    }
+
+    /// <summary>
+    /// Antigravity lifecycle hooks (spec §9.5): camelCase protojson payloads (<c>conversationId</c>, <c>hookEventName</c>).
+    /// <c>PreInvocation</c> marks the conversation busy on turn start (<c>invocationNum == 0</c>) and injects a token-debounced
+    /// inbox notice whenever <c>status.json</c> carries unseen waiting items or warnings; <c>PreToolUse</c> forces approval
+    /// (<c>force_ask</c>) on rtfc's outbound <c>send</c> and <c>inbox_reply</c> MCP calls; <c>SessionStart</c> and <c>Stop</c>
+    /// clear transient state. Always emits valid strict protojson.
+    /// </summary>
+    private static void HandleAntigravityHook(CommandContext ctx, JsonElement root, string conversationId, string eventName)
+    {
+        switch (eventName)
+        {
+            case "SessionStart":
+                SessionActivity.MarkIdle(ctx.Home, conversationId);
+                SessionNudges.Clear(ctx.Home, conversationId);
+                ctx.Out.WriteLine("{}");
+                return;
+
+            case "PreInvocation":
+                if (IntProperty(root, "invocationNum") is > 0)
+                {
+                    ctx.Out.WriteLine("{}");
+                    return;
+                }
+
+                SessionActivity.MarkBusy(ctx.Home, conversationId);
+                var status = StatusFile.Read(ctx.Home.StatusPath);
+                var directory = AntigravityDirectory(root);
+                var summary = status is null ? "" : string.Join("  ", StatusSegments(status, directory, includeGlobalState: false));
+                if (summary.Length == 0)
+                {
+                    SessionNudges.Clear(ctx.Home, conversationId);
+                    ctx.Out.WriteLine("{}");
+                    return;
+                }
+
+                var tokens = AttentionTokens(status!, directory);
+                if (tokens.Count == 0)
+                {
+                    tokens.Add("legacy:" + summary);
+                }
+
+                var seen = SessionNudges.ReadKeys(ctx.Home, conversationId);
+                if (!tokens.Any(k => !seen.Contains(k)))
+                {
+                    // Prune dismissed items so the seen set never outlives what is still parked.
+                    SessionNudges.WriteKeys(ctx.Home, conversationId, tokens.Where(seen.Contains));
+                    ctx.Out.WriteLine("{}");
+                    return;
+                }
+
+                SessionNudges.WriteKeys(ctx.Home, conversationId, tokens);
+                var inject = new JsonObject
+                {
+                    ["injectSteps"] = new JsonArray(
+                        new JsonObject
+                        {
+                            ["systemMessage"] = new JsonObject
+                            {
+                                ["systemMessage"] = $"rtfc inbox: {summary}. Mention this briefly to the user or check with the rtfc inbox_list tool if they ask; do not open or act on incoming items unless the user asks.",
+                                ["metadata"] = new JsonObject
+                                {
+                                    ["user_markdown"] = $"**rtfc:** {summary}",
+                                },
+                            },
+                        }),
+                };
+                ctx.Out.WriteLine(inject.ToJsonString());
+                return;
+
+            case "PreToolUse":
+                if (IsOutboundRtfcMcpCall(root, AntigravityToolName(root)))
+                {
+                    ctx.Out.WriteLine(new JsonObject
+                    {
+                        ["decision"] = "force_ask",
+                        ["reason"] = "Review the exact message text before rtfc sends it.",
+                    }.ToJsonString());
+                }
+                else
+                {
+                    ctx.Out.WriteLine("{}");
+                }
+
+                return;
+
+            case "Stop":
+                SessionActivity.MarkIdle(ctx.Home, conversationId);
+                ctx.Out.WriteLine("{}");
+                return;
+
+            default:
+                ctx.Out.WriteLine("{}");
+                return;
+        }
+    }
+
+    private static string? AntigravityDirectory(JsonElement root)
+    {
+        var directory = StringProperty(root, "cwd");
+        if (string.IsNullOrEmpty(directory)
+            && root.TryGetProperty("workspacePaths", out var paths) && paths.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var entry in paths.EnumerateArray())
+            {
+                if (entry.ValueKind == JsonValueKind.String && entry.GetString() is { Length: > 0 } first)
+                {
+                    directory = first;
+                    break;
+                }
+            }
+        }
+
+        if (string.IsNullOrEmpty(directory))
+        {
+            return null;
+        }
+
+        try
+        {
+            return ProjectPaths.Key(directory);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
+        }
+    }
+
+    private static string? AntigravityToolName(JsonElement root) =>
+        root.ValueKind == JsonValueKind.Object
+        && root.TryGetProperty("toolCall", out var call) && call.ValueKind == JsonValueKind.Object
+            ? StringProperty(call, "name")
+            : null;
+
+    /// <summary>
+    /// True when Antigravity is about to invoke rtfc's outbound MCP tools (<c>send</c> or <c>inbox_reply</c>), which must
+    /// always prompt the user with the exact text leaving the machine (spec §9.2, §9.5).
+    /// </summary>
+    private static bool IsOutboundRtfcMcpCall(JsonElement root, string? toolName)
+    {
+        if (toolName != "call_mcp_tool"
+            || !root.TryGetProperty("toolCall", out var call) || call.ValueKind != JsonValueKind.Object
+            || !call.TryGetProperty("args", out var args) || args.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        var server = StringProperty(args, "ServerName") ?? StringProperty(args, "serverName");
+        var tool = StringProperty(args, "ToolName") ?? StringProperty(args, "toolName");
+        if (string.IsNullOrEmpty(server) || tool is not ("send" or "inbox_reply"))
+        {
+            return false;
+        }
+
+        return string.Equals(server, "rtfc", StringComparison.OrdinalIgnoreCase)
+            || server.EndsWith("_rtfc", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// The opaque attention tokens visible to <paramref name="directory"/>: global messages, all items and warnings in the
+    /// current project, and parked person messages in other projects (matching what <see cref="StatusSegments"/> shows).
+    /// </summary>
+    private static List<string> AttentionTokens(StatusSnapshot status, string? directory)
+    {
+        var projects = status.Projects ?? [];
+        var here = directory is null ? null : projects.Keys.Where(root => ProjectPaths.Contains(root, directory)).MaxBy(root => root.Length);
+        var tokens = new List<string>();
+        if (status.Global.Attention is { Length: > 0 } global)
+        {
+            tokens.AddRange(global);
+        }
+
+        if (here is not null && projects[here].Attention is { Length: > 0 } local)
+        {
+            tokens.AddRange(local);
+        }
+
+        foreach (var (key, project) in projects)
+        {
+            if (key == here || project.Attention is not { Length: > 0 } other)
+            {
+                continue;
+            }
+
+            foreach (var token in other)
+            {
+                if (token.StartsWith("m:", StringComparison.Ordinal))
+                {
+                    tokens.Add(token);
+                }
+            }
+        }
+
+        return tokens;
+    }
+
+    private static int? IntProperty(JsonElement root, string name) =>
+        root.ValueKind == JsonValueKind.Object && root.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var number)
+            ? number
+            : null;
+
+    private static async Task HandleClaudeHookAsync(CommandContext ctx, JsonElement root, string session)
+    {
+        switch (StringProperty(root, "hook_event_name"))
+        {
+            case "UserPromptSubmit":
+                {
+                    // Every prompt, typed or pushed, starts or joins a turn: pushes wait until it is over (spec §7.3).
+                    var prompted = PushedMessage(StringProperty(root, "prompt"));
+                    var open = prompted is not null && SessionActivity.InTurn(ctx.Home, session) ? SessionGates.Read(ctx.Home, session) : null;
+                    SessionActivity.MarkBusy(ctx.Home, session);
+                    if (prompted is { } pushed)
+                    {
+                        // A second item in a turn still going: which item an answer is about can no longer be told, so the gate
+                        // reports none and shuts again until the user accepts what is in front of them now (spec §10.4).
+                        var gate = open is not null && (open.Mixed || open.Id != pushed.Id)
+                            ? new SessionGate("", "", GateState.Pending, open.Kind == InboxKind.Source || pushed.Kind == InboxKind.Source ? InboxKind.Source : InboxKind.Person, Mixed: true)
+                            : new SessionGate(pushed.Id, pushed.From, GateState.Pending, pushed.Kind);
+                        SessionGates.Write(ctx.Home, session, gate);
+                        await NoteShownAsync(ctx, session, pushed.Id).ConfigureAwait(false);
+                    }
+
+                    break;
+                }
+
+            case "PreToolUse":
+                if (StringProperty(root, "tool_name") == "AskUserQuestion")
+                {
+                    // The user may take hours to answer, and nothing renews the busy mark meanwhile (spec §7.3).
+                    SessionActivity.MarkAsking(ctx.Home, session);
+                }
+                else if (SessionGates.Read(ctx.Home, session) is { State: not GateState.Accepted } gate)
+                {
+                    ctx.Out.WriteLine(Deny(gate));
+                }
+
+                break;
+
+            case "PostToolUse":
+                if (StringProperty(root, "tool_name") == "AskUserQuestion")
+                {
+                    SessionActivity.MarkBusy(ctx.Home, session);
+                }
+
+                if (StringProperty(root, "tool_name") == "AskUserQuestion" && SessionGates.Read(ctx.Home, session) is { } asked)
+                {
+                    var answer = Decision(root, asked.Kind);
+                    if (asked.State == GateState.Pending)
+                    {
+                        switch (answer)
+                        {
+                            case Answer.Accept:
+                                SessionGates.Write(ctx.Home, session, asked with { State = GateState.Accepted, Asked = true });
+                                await NoteDecisionAsync(ctx, asked, GateOutcome.Accepted).ConfigureAwait(false);
+                                break;
+                            case Answer.Decline:
+                                SessionGates.Write(ctx.Home, session, asked with { State = GateState.Declined, Asked = true });
+                                await NoteDecisionAsync(ctx, asked, GateOutcome.Declined).ConfigureAwait(false);
+                                break;
+                            case Answer.NothingToDo:
+                                // The user said so: the item is dismissed. The gate shuts for the turn, as for a decline.
+                                SessionGates.Write(ctx.Home, session, asked with { State = GateState.Declined, Asked = true });
+                                await NoteDecisionAsync(ctx, asked, GateOutcome.NoAction).ConfigureAwait(false);
+                                break;
+                            case Answer.Later:
+                                SessionGates.Write(ctx.Home, session, asked with { State = GateState.Declined, Asked = true });
+                                await NoteDecisionAsync(ctx, asked, GateOutcome.Later).ConfigureAwait(false);
+                                break;
+                            case Answer.Other when asked.Kind == InboxKind.Source && !asked.Asked:
+                                // The user picked an action for a source item; the Accept/Decline question comes next.
+                                SessionGates.Write(ctx.Home, session, asked with { Asked = true });
+                                break;
+                        }
+                    }
+                    else if (asked is { State: GateState.Accepted, Kind: InboxKind.Source } && answer is Answer.Dismiss or Answer.Keep)
+                    {
+                        // The accepted action is done and the user said what becomes of the item; the gate stays open.
+                        await NoteDecisionAsync(ctx, asked, answer == Answer.Dismiss ? GateOutcome.Dismissed : GateOutcome.Kept).ConfigureAwait(false);
+                    }
+                }
+
+                break;
+
+            case "Stop":
+                // A source item's turn that ended without a question found nothing to do (spec §10.4): the daemon dismisses it.
+                if (SessionGates.Read(ctx.Home, session) is { Kind: InboxKind.Source, State: GateState.Pending, Asked: false, Id.Length: > 0 } quiet)
+                {
+                    await NoteDecisionAsync(ctx, quiet, GateOutcome.NothingToDo).ConfigureAwait(false);
+                }
+
+                SessionGates.Clear(ctx.Home, session);
+                SessionActivity.MarkIdle(ctx.Home, session);
+                break;
+
+            case "SessionStart":
+            case "SessionEnd":
+                SessionGates.Clear(ctx.Home, session);
+                SessionActivity.MarkIdle(ctx.Home, session);
+                break;
+
+            case "StopFailure":
+                // The turn ended on an API error. The gate stays shut until a turn ends properly; the session is idle all the same.
+                SessionActivity.MarkIdle(ctx.Home, session);
+                break;
+
+            case "Notification":
+                // Claude Code waiting for the user's next prompt: the only sign that a turn the user interrupted is over.
+                if (StringProperty(root, "notification_type") == "idle_prompt"
+                    || (StringProperty(root, "message") ?? "").Contains("waiting for your input", StringComparison.OrdinalIgnoreCase))
+                {
+                    SessionActivity.MarkIdle(ctx.Home, session);
+                }
+
+                break;
+        }
     }
 
     private enum Answer { None, Accept, Decline, NothingToDo, Later, Dismiss, Keep, Other }
@@ -1434,7 +1657,7 @@ public static class Commands
 
         ctx.Out.WriteLine($"Account {name} ({type}) added: {identity.DisplayName} at {uri.Host}.");
         ctx.Out.WriteLine($"The token is in {Core.Sources.AccountStore.TokenPath(ctx.Home, name)}, readable only by you; rtfc uses it to read, never to write.");
-        ctx.Out.WriteLine($"Next: list a subscription under \"sources\" in <project>/.claude/rtfc.local.json with \"account\": \"{name}\", then run /rtfc:sources-approve there.");
+        ctx.Out.WriteLine($"Next: list a subscription under \"sources\" in <project>/.claude/rtfc.local.json (or .agents/rtfc.local.json) with \"account\": \"{name}\", then run `rtfc sources approve` (or /rtfc:sources-approve) there.");
         return 0;
     }
 
@@ -1495,7 +1718,7 @@ public static class Commands
 
         ctx.Out.WriteLine($"Account {name} ({(stream ? "streaming feed" : "feed")}) added: the command answered with {described}.");
         ctx.Out.WriteLine($"The command is in {Core.Sources.AccountStore.TokenPath(ctx.Home, name)}, readable only by you.");
-        ctx.Out.WriteLine($"Next: list a subscription under \"sources\" in <project>/.claude/rtfc.local.json with \"account\": \"{name}\", then run /rtfc:sources-approve there. What the feed already holds is taken as seen; only what comes after lands.");
+        ctx.Out.WriteLine($"Next: list a subscription under \"sources\" in <project>/.claude/rtfc.local.json (or .agents/rtfc.local.json) with \"account\": \"{name}\", then run `rtfc sources approve` (or /rtfc:sources-approve) there. What the feed already holds is taken as seen; only what comes after lands.");
         return 0;
     }
 
@@ -1581,7 +1804,7 @@ public static class Commands
             }
 
             ctx.Out.WriteLine(result.Reason == "0"
-                ? $"Nothing waits for approval in {result.Handle}. Subscriptions live in .claude/rtfc.local.json there."
+                ? $"Nothing waits for approval in {result.Handle}. Subscriptions live in .claude/rtfc.local.json or .agents/rtfc.local.json there."
                 : $"Approved {result.Reason} subscription(s) in {result.Handle}; polling starts now. Items land in this project's inbox and status line.");
             return 0;
         }
@@ -1595,7 +1818,7 @@ public static class Commands
         var views = await client.SourcesAsync(line.Flag("all") ? null : ProjectDirectory(line), ctx.CancellationToken).ConfigureAwait(false);
         if (views.Length == 0)
         {
-            ctx.Out.WriteLine("No source subscriptions. Add a \"sources\" array to <project>/.claude/rtfc.local.json and run `rtfc sources approve` there.");
+            ctx.Out.WriteLine("No source subscriptions. Add a \"sources\" array to <project>/.claude/rtfc.local.json or <project>/.agents/rtfc.local.json and run `rtfc sources approve` there.");
             return 0;
         }
 

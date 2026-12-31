@@ -17,25 +17,39 @@ public sealed record SubscriptionSpec(string Account, string? Type, JsonObject S
 public sealed record SubscriptionsDocument(IReadOnlyList<SubscriptionSpec> Sources, string? Error);
 
 /// <summary>
-/// Reads <c>&lt;project&gt;/.claude/rtfc.local.json</c>. The file is editable by anything that can write to the repo, including
-/// Claude, so nothing in it is trusted until <c>rtfc sources approve</c> has seen it: the daemon only records what it says.
+/// Reads <c>&lt;project&gt;/.claude/rtfc.local.json</c> or <c>&lt;project&gt;/.agents/rtfc.local.json</c>. The file is editable by
+/// anything that can write to the repo, including the agent, so nothing in it is trusted until <c>rtfc sources approve</c> has
+/// seen it: the daemon only records what it says.
 /// </summary>
 public static class SubscriptionsFile
 {
     public const string RelativePath = ".claude/rtfc.local.json";
+    public const string AgentsRelativePath = ".agents/rtfc.local.json";
     private const int MaxEntries = 32;
 
     public static string PathFor(string projectRoot) => Path.Combine(projectRoot, ".claude", "rtfc.local.json");
 
-    /// <summary>Null when there is no file.</summary>
+    public static string AgentsPathFor(string projectRoot) => Path.Combine(projectRoot, ".agents", "rtfc.local.json");
+
+    /// <summary>Null when neither file exists. An error when both exist so nothing is silently ignored.</summary>
     public static SubscriptionsDocument? Read(string projectRoot)
     {
-        var path = PathFor(projectRoot);
-        if (!File.Exists(path))
+        var claudePath = PathFor(projectRoot);
+        var agentsPath = AgentsPathFor(projectRoot);
+        var hasClaude = File.Exists(claudePath);
+        var hasAgents = File.Exists(agentsPath);
+        if (!hasClaude && !hasAgents)
         {
             return null;
         }
 
+        if (hasClaude && hasAgents)
+        {
+            return new SubscriptionsDocument([], $"Both {RelativePath} and {AgentsRelativePath} exist; keep subscriptions in one of them.");
+        }
+
+        var path = hasClaude ? claudePath : agentsPath;
+        var relative = hasClaude ? RelativePath : AgentsRelativePath;
         string text;
         try
         {
@@ -43,13 +57,15 @@ public static class SubscriptionsFile
         }
         catch (IOException ex)
         {
-            return new SubscriptionsDocument([], $"Could not read {RelativePath}: {ex.Message}");
+            return new SubscriptionsDocument([], $"Could not read {relative}: {ex.Message}");
         }
 
-        return Parse(text);
+        return Parse(text, relative);
     }
 
-    public static SubscriptionsDocument Parse(string text)
+    public static SubscriptionsDocument Parse(string text) => Parse(text, RelativePath);
+
+    public static SubscriptionsDocument Parse(string text, string relativePath)
     {
         JsonNode? root;
         try
@@ -58,12 +74,12 @@ public static class SubscriptionsFile
         }
         catch (JsonException ex)
         {
-            return new SubscriptionsDocument([], $"{RelativePath} is not valid JSON: {ex.Message}");
+            return new SubscriptionsDocument([], $"{relativePath} is not valid JSON: {ex.Message}");
         }
 
         if (root is not JsonObject document)
         {
-            return new SubscriptionsDocument([], $"{RelativePath} must be a JSON object with a \"sources\" array.");
+            return new SubscriptionsDocument([], $"{relativePath} must be a JSON object with a \"sources\" array.");
         }
 
         if (document["sources"] is not JsonArray sources)
@@ -73,7 +89,7 @@ public static class SubscriptionsFile
 
         if (sources.Count > MaxEntries)
         {
-            return new SubscriptionsDocument([], $"{RelativePath} lists {sources.Count} sources; the limit is {MaxEntries}.");
+            return new SubscriptionsDocument([], $"{relativePath} lists {sources.Count} sources; the limit is {MaxEntries}.");
         }
 
         var specs = new List<SubscriptionSpec>();

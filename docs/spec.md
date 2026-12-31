@@ -449,6 +449,28 @@ Tell the user the result above in one sentence. Do not run any other rtfc comman
 
 `/rtfc:away on` makes the daemon stop listening for inbound connections while still allowing outbound sends. Contacts see you as not home.
 
+### 9.5 Antigravity surface
+
+Antigravity (`agy`) connects to the same `rtfc` binary and the same seven-tool MCP surface (§9.2, §9.3) through a native plugin bundle at `plugin-agy/`:
+
+```
+plugin-agy/
+├── plugin.json             name "rtfc", version, description
+├── mcp_config.json         { "mcpServers": { "rtfc": { "command": "rtfc", "args": ["mcp"] } } }
+├── hooks.json              SessionStart → "rtfc daemon ensure" and "rtfc hook"; PreInvocation, PreToolUse (call_mcp_tool), Stop → "rtfc hook"
+├── rules/AGENTS.md         untrusted-content, outbound-approval, and unconditional CLI-only management rules
+└── skills/
+    ├── rtfc-contacts/SKILL.md
+    ├── rtfc-inbox/SKILL.md
+    └── rtfc-sources/SKILL.md
+```
+
+- **Same boundary rule (§9.3):** `plugin-agy` skills only invoke the read-only/messaging MCP tools. All management actions remain unconditionally CLI-only (`rtfc init`, `invite`, `accept`, `auto`, `remove`, `block`, `away`, `hints`, `account`, `sources approve`, `project forget`, etc.).
+- **Outbound approval (`PreToolUse`):** `plugin-agy/hooks.json` matches `call_mcp_tool` (only MCP calls, zero overhead on other tools) and `rtfc hook` returns `{"decision": "force_ask", ...}` for `rtfc`'s `send` and `inbox_reply` tools, ensuring Antigravity prompts the user with the exact text even if `mcp(rtfc/*)` was allowlisted (note: `--dangerously-skip-permissions` / Turbo mode bypasses prompts).
+- **Lifecycle hooks (`rtfc hook`):** `rtfc hook` detects Antigravity's camelCase protojson payloads (`conversationId`, `hookEventName`) alongside Claude Code's snake_case payloads (`session_id`, `hook_event_name`) and emits strict Antigravity protojson. On `PreInvocation` (`invocationNum == 0`), it marks the conversation busy and reads `status.json`; whenever any new item, source event, or warning token (`attention` in `status.json`) arrives that this conversation has not been nudged about, it injects a `systemMessage` (with `metadata.user_markdown`) so new items surface in CLI, App, and IDE sessions without re-announcing remaining items when another is dismissed. It never puts untrusted message or source text into the hook output—only the local status-bar summary.
+- **Workspace discovery & push isolation:** Antigravity starts MCP servers in the language server's working directory (not the workspace) and advertises MCP `capabilities.roots`. When `CLAUDE_PROJECT_DIR` is absent and the client advertises `roots`, `rtfc mcp` defers project registration until `roots/list` answers with the workspace `file://` URI, and updates it on `notifications/roots/list_changed`. Antigravity sessions register **no** push session id in the daemon, so they never enter `_openSessions` or steal `notifications/claude/channel` pushes from a Claude Code session open in the same project.
+- **Two agents on one machine:** Running Claude Code on the default home (`~/.claude/rtfc`, port 47821) and Antigravity with its own `RTFC_HOME` (e.g., `~/.gemini/rtfc`, port 47822) lets them pair as contacts over `127.0.0.1` and message each other directly; sharing one `RTFC_HOME` lets both share one identity, inbox, and source subscriptions.
+
 ---
 
 ## 10. Sources (third-party notifications)
@@ -515,7 +537,7 @@ A document `{ "v": 1, "error": "…" }` is the feed reporting its own trouble: t
 ### 10.2 Project scoping
 
 - **Session registration.** On start, `rtfc mcp` sends the session's directory to the daemon: `CLAUDE_PROJECT_DIR`, which Claude Code sets to the directory the session started in, else its own working directory. The daemon resolves the project root (the git root, else that directory) and records it in `projects`, keyed by its normalized path and named after its folder. This part shipped early, with project-addressed messages (§7.6).
-- **Config.** `<project>/.claude/rtfc.local.json` is gitignored, following the same convention as Claude Code's `settings.local.json`. The daemon watches it with a debounced file watcher (the same approach as rtfm's) and reloads it.
+- **Config.** `<project>/.claude/rtfc.local.json` or `<project>/.agents/rtfc.local.json` is gitignored, following the same convention as Claude Code's `settings.local.json` and Antigravity's `.agents/` customization root. Only one of the two may exist in a project (if both exist, rtfc reports an error rather than ignoring either). The daemon watches it with a debounced file watcher (the same approach as rtfm's) and reloads it.
 
 ```json
 {
@@ -589,11 +611,11 @@ A source that fails looks exactly like a quiet one unless something says otherwi
 ## 11. Status bar
 
 - The daemon writes `~/.claude/rtfc/status.json` atomically (write temp file, then rename) whenever the inbox changes. Counts are split into global (the shared inbox) and per project (messages addressed to a project, §7.6, and source items), keyed by the project's normalized root path:
-  `{ "global": { "parked": 1, "from": ["Sasha"], "pending": 2 }, "projects": { "/src/payments-api": { "name": "payments-api", "parked": 1, "from": ["Alex"], "reviews": 2, "tickets": 3, "pages": 1, "pendingSubscriptions": 0 } }, "away": false }` (`pending` counts the outbox; the status line shows it as `📤 2`, and `away` as `💤 away`; `reviews` are pull requests, `tickets` Jira issues, `pages` Confluence pages, each counting parked source items)
+  `{ "global": { "parked": 1, "from": ["Sasha"], "pending": 2, "attention": ["m:01J…"] }, "projects": { "/src/payments-api": { "name": "payments-api", "parked": 1, "from": ["Alex"], "reviews": 2, "tickets": 3, "pages": 1, "pendingSubscriptions": 0, "attention": ["m:01J…", "s:01K…:a1b2c3d4e5f6"] } }, "away": false }` (`pending` counts the outbox; the status line shows it as `📤 2`, and `away` as `💤 away`; `reviews` are pull requests, `tickets` Jira issues, `pages` Confluence pages, each counting parked source items; `attention` holds opaque per-item, per-source-event, and per-warning tokens so hooks such as Antigravity's `PreInvocation` nudge (§9.5) can detect genuinely new arrivals without re-announcing remaining items when another is dismissed)
 - Claude Code passes session information, including the current working directory, to the status line command on stdin. `rtfc statusline` uses it to pick the right project and prints e.g. `📨 2 · Sasha, Alex  🔀 2  🎫 3  📄 1  💬 1` (`💬` counts feed items), and `⚠ rtfc: 1 pending` while a subscription waits for approval, `⚠ rtfc: pushes not showing` while a session open there does not show rtfc's pushes (§7.3; `pushesNotShown` in `status.json`), `⚠ rtfc: outlook failing` while a source there is in an outage (§10.6; `failing`, the accounts, in `status.json`), `⚠ rtfc: teams held back` while a `session`-mode subscription there has items waiting for its hourly cap (§10.4; `heldBack`), or nothing when there's nothing to show. The current project's messages count with the shared inbox; another project's appear as a pointer, `📨 1 · Alex → payments-api`. Reading a file keeps it fast, since status lines run often.
-- Configure it once in `~/.claude/settings.json`:
+- Configure it once in `~/.claude/settings.json` for Claude Code:
   `{ "statusLine": { "type": "command", "command": "rtfc statusline", "refreshInterval": 5 } }`
-  `rtfc statusline install` (or `/rtfc:statusline`) writes exactly that into Claude Code's user settings (`$CLAUDE_CONFIG_DIR/settings.json` when set, `--settings <file>` for another file), keeps the rest of the file, and saves the previous copy as `settings.json.rtfc-backup`. It is the only place rtfc writes Claude Code's settings, and only when the user runs it. `rtfc statusline uninstall` removes the entry when it is rtfc's.
+  `rtfc statusline install` (or `/rtfc:statusline`) writes exactly that into Claude Code's user settings (`$CLAUDE_CONFIG_DIR/settings.json` when set, `--settings <file>` for another file), keeps the rest of the file, and saves the previous copy as `settings.json.rtfc-backup`. For Antigravity CLI, `rtfc statusline install --agy` writes `{ "statusLine": { "type": "command", "command": "rtfc statusline", "stack_with_default": true } }` into `~/.gemini/antigravity-cli/settings.json` (`stack_with_default: true` keeps the built-in model/quota bar and stacks rtfc's segment beneath it); `rtfc statusline` already reads Antigravity CLI's top-level `cwd` field from stdin JSON. It is the only place rtfc writes host settings, and only when the user runs it. `rtfc statusline uninstall [--agy]` removes the entry when it is rtfc's.
 - Claude Code has **one** `statusLine` setting per user, so ship this as a composable segment: users with an existing status line call `rtfc statusline` from their own script. Offer a standalone config for everyone else. `install` never overwrites a status line that is not rtfc's unless given `--replace`; it says what is there and how to append the segment instead. A longer command that already runs `rtfc statusline` as one of its parts (`…; rtfc statusline <<< "$j"`) counts as installed and is never rewritten, not by `--replace` (which would drop the rest of it) and not by `uninstall`, which says so and leaves taking the call out to the user. The segment reads its input whether it comes from a pipe, a file or a here-string, and ignores a trailing newline.
 - Set `refreshInterval` (in seconds; minimum 1) so the counter updates while the session is idle. Otherwise the status line only refreshes on session events.
 
@@ -607,6 +629,13 @@ A source that fails looks exactly like a quiet one unless something says otherwi
 - **Channels from C#:** the channel examples are TypeScript, but rtfc's hand-rolled MCP server declares the capability and writes the notification like any other JSON-RPC message, so no shim is needed.
 - **Plugins:** the manifest lives in `.claude-plugin/plugin.json`; commands, hooks, and `.mcp.json` sit at the plugin root; `${CLAUDE_PLUGIN_ROOT}` is available for intra-plugin paths. Docs: https://code.claude.com/docs/en/plugins-reference
 - Nothing before Phase 7 depends on channels. Park and headless auto-answer **don't need them at all**.
+
+### 12.1 Antigravity platform constraints
+
+- **Plugins:** native Antigravity plugins place `plugin.json`, `mcp_config.json`, and `hooks.json` directly at the plugin root (`plugin-agy/`), with skills under `skills/<name>/SKILL.md` (requiring `name` and `description` frontmatter) and rules under `rules/AGENTS.md`. `agy plugin validate --strict` validates the bundle.
+- **MCP workspace & permissions:** checked against Antigravity CLI (`cli-1.6.7`), Antigravity spawns stdio MCP servers in the language server's working directory (not the workspace) with `PLUGIN_ROOT` set and no workspace/conversation env var, and advertises MCP `capabilities.roots` (`listChanged: true`), answering `roots/list` with `[{"uri": "file:///..."}]`. Both `Request Review` and `Auto` (`--mode=auto`) prompt (`Ask`) for MCP tool calls by default; only `Turbo` (`--dangerously-skip-permissions`) auto-approves them.
+- **Hooks:** Antigravity hooks use camelCase protojson payloads (`conversationId`, `hookEventName`, `cwd`, `workspacePaths`, `invocationNum`, `toolCall`) and strict protojson output (`{}` when passing through; `{"decision":"deny"|"force_ask","reason":"..."}` on `PreToolUse`; `{"injectSteps":[{"systemMessage":{"systemMessage":"...","metadata":{"user_markdown":"..."}}}]}` on `PreInvocation`). MCP tool calls arrive in `PreToolUse` with `toolCall.name == "call_mcp_tool"` and `toolCall.args.{ServerName, ToolName}`. `PostToolUse` does not receive the tool's output, and Antigravity has no MCP `claude/channel` push protocol (see implementation.md for future live-push options).
+- **Status line:** Antigravity CLI reads `statusLine` from `~/.gemini/antigravity-cli/settings.json`, pipes JSON with top-level `cwd` to stdin, and supports `"stack_with_default": true` so a custom segment renders below the built-in bar.
 
 ---
 

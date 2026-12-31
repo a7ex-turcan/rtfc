@@ -37,6 +37,9 @@ public sealed class RtfcHome
     /// <summary>One small file per Claude Code session that is in the middle of a turn, so pushes wait for it to be idle (spec §7.3).</summary>
     public string ActivityDirectory => Path.Combine(Root, "busy");
 
+    /// <summary>One small file per Antigravity conversation recording the last inbox summary nudged by its PreInvocation hook (spec §9.5).</summary>
+    public string NudgesDirectory => Path.Combine(Root, "nudges");
+
     /// <summary>One private file per third-party account, holding its token (spec §10.5).</summary>
     public string AccountsDirectory => Path.Combine(KeysDirectory, "accounts");
 

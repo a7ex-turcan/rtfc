@@ -1,0 +1,37 @@
+{
+  "rtfc": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "rtfc daemon ensure"
+      },
+      {
+        "type": "command",
+        "command": "rtfc hook"
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "rtfc hook"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "rtfc hook"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "rtfc hook"
+      }
+    ]
+  }
+}
