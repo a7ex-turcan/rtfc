@@ -340,7 +340,7 @@ public class AgyProcessRunnerTests
             await File.WriteAllTextAsync(earlyExit, """
                 #!/bin/bash
                 exec <&-
-                printf '{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"unknown agent \"rtfc-headless\""}}\n'
+                printf '%s\n' '{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"unknown agent \"rtfc-headless\""}}'
                 exit 1
                 """, Ct);
             File.SetUnixFileMode(earlyExit, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
