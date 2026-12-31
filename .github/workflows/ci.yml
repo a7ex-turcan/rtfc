@@ -71,19 +71,20 @@ jobs:
       - name: JSON is well-formed
         run: |
           set -euo pipefail
-          find plugin .claude-plugin -name '*.json' -print0 | xargs -0 -n1 jq empty
+          find plugin plugin-agy .claude-plugin -name '*.json' -print0 | xargs -0 -n1 jq empty
 
-      # The version is declared in three places (see CHANGELOG.md); a release that moves
+      # The version is declared in four places (see CHANGELOG.md); a release that moves
       # one and not the others ships a tool and a plugin that disagree about what they are.
       - name: Version is declared consistently
         run: |
           set -euo pipefail
           csproj=$(sed -nE 's|.*<Version>([^<]+)</Version>.*|\1|p' src/Rtfc/Rtfc.csproj)
           plugin=$(jq -r .version plugin/.claude-plugin/plugin.json)
+          plugin_agy=$(jq -r .version plugin-agy/plugin.json)
           changelog=$(grep -m1 -oE '^## \[[0-9]+\.[0-9]+\.[0-9]+\]' CHANGELOG.md | tr -d '[]# ')
-          echo "csproj=$csproj plugin=$plugin changelog=$changelog"
-          [ -n "$csproj" ] && [ "$csproj" = "$plugin" ] && [ "$csproj" = "$changelog" ] || {
-            echo "The version differs between Rtfc.csproj, plugin.json and CHANGELOG.md."; exit 1; }
+          echo "csproj=$csproj plugin=$plugin plugin_agy=$plugin_agy changelog=$changelog"
+          [ -n "$csproj" ] && [ "$csproj" = "$plugin" ] && [ "$csproj" = "$plugin_agy" ] && [ "$csproj" = "$changelog" ] || {
+            echo "The version differs between Rtfc.csproj, plugin.json, plugin-agy/plugin.json and CHANGELOG.md."; exit 1; }
 
       # The boundary rule (spec §9.3, AGENTS.md): anything that changes who can reach you
       # or what your Claude does automatically is CLI-only, and only a human may start it.
@@ -102,7 +103,13 @@ jobs:
               status=1
             fi
           done
-          if grep -rnE 'Bash\(rtfc(:\*| ?\*|\))' plugin; then
+          for f in plugin-agy/skills/*/SKILL.md; do
+            if grep -q '!`rtfc' "$f"; then
+              echo "$f in plugin-agy must not shell out to rtfc"
+              status=1
+            fi
+          done
+          if grep -rnE 'Bash\(rtfc(:\*| ?\*|\))' plugin plugin-agy; then
             echo 'A blanket rtfc permission appears above. Scope it to one subcommand.'
             status=1
           fi

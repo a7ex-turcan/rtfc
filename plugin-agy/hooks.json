@@ -1,0 +1,26 @@
+{
+  "rtfc": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "rtfc daemon ensure"
+      },
+      {
+        "type": "command",
+        "command": "rtfc hook"
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "rtfc hook"
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "rtfc hook"
+      }
+    ]
+  }
+}

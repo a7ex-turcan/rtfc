@@ -447,4 +447,149 @@ public class HookTests
         var experimental = JsonNode.Parse(output.ToString().Split('\n')[0])!["result"]!["capabilities"]!["experimental"]!.AsObject();
         Assert.Equal(["claude/channel"], experimental.Select(p => p.Key));
     }
+
+    private static JsonObject AgyEvent(string name, string conversation = Session) =>
+        new() { ["conversationId"] = conversation, ["hookEventName"] = name };
+
+    [Fact]
+    public void Antigravity_pre_invocation_nudges_once_for_waiting_items_and_repeats_only_when_status_changes()
+    {
+        using var temp = new TempHome();
+        var project = Path.Combine(temp.Home.Root, "payments-api");
+        Directory.CreateDirectory(project);
+        var key = ProjectPaths.Key(project);
+
+        // Away or outgoing outbox alone does not nudge.
+        StatusFile.Write(temp.Home.StatusPath, new StatusSnapshot(new StatusGlobal(0, [], Pending: 2), [], Away: true));
+        var pre = AgyEvent("PreInvocation");
+        pre["invocationNum"] = 0;
+        pre["cwd"] = project;
+        Assert.Equal((0, "{}\n"), (Hook(temp, pre).Code, Hook(temp, pre).Output.ReplaceLineEndings("\n")));
+
+        // Waiting contact message and project ticket nudge once on invocation 0.
+        StatusFile.Write(temp.Home.StatusPath, new StatusSnapshot(
+            new StatusGlobal(1, ["claude"]),
+            new Dictionary<string, ProjectStatus>(StringComparer.Ordinal)
+            {
+                [key] = new("payments-api", 0, [], Tickets: 2),
+            },
+            Away: false));
+
+        var (code, output) = Hook(temp, pre);
+        Assert.Equal(0, code);
+        var parsed = JsonNode.Parse(output)!.AsObject();
+        var sys = parsed["injectSteps"]![0]!["systemMessage"]!.AsObject();
+        Assert.Contains("📨 1 · claude", sys["systemMessage"]!.GetValue<string>());
+        Assert.Contains("🎫 2", sys["systemMessage"]!.GetValue<string>());
+        Assert.Equal("**rtfc:** 📨 1 · claude  🎫 2", sys["metadata"]!["user_markdown"]!.GetValue<string>());
+
+        // Repeating the same turn or next turn with unchanged status does not nag again.
+        Assert.Equal("{}", Hook(temp, pre).Output.Trim());
+
+        // Follow-up model calls inside a turn (invocationNum > 0) always return {} quickly.
+        pre["invocationNum"] = 1;
+        Assert.Equal("{}", Hook(temp, pre).Output.Trim());
+
+        // When status changes, invocation 0 nudges with the updated summary.
+        StatusFile.Write(temp.Home.StatusPath, new StatusSnapshot(new StatusGlobal(2, ["claude", "sasha"]), [], Away: false));
+        pre["invocationNum"] = 0;
+        var updated = JsonNode.Parse(Hook(temp, pre).Output)!.AsObject();
+        Assert.Equal("**rtfc:** 📨 2 · claude, sasha", updated["injectSteps"]![0]!["systemMessage"]!["metadata"]!["user_markdown"]!.GetValue<string>());
+
+        // Once cleared, a later message nudges again.
+        StatusFile.Write(temp.Home.StatusPath, new StatusSnapshot(new StatusGlobal(0, []), [], Away: false));
+        Assert.Equal("{}", Hook(temp, pre).Output.Trim());
+        Assert.Null(SessionNudges.Read(temp.Home, Session));
+
+        StatusFile.Write(temp.Home.StatusPath, new StatusSnapshot(new StatusGlobal(1, ["claude"]), [], Away: false));
+        var renudged = JsonNode.Parse(Hook(temp, pre).Output)!.AsObject();
+        Assert.Equal("**rtfc:** 📨 1 · claude", renudged["injectSteps"]![0]!["systemMessage"]!["metadata"]!["user_markdown"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void Antigravity_pre_invocation_falls_back_to_workspace_paths_when_cwd_is_missing()
+    {
+        using var temp = new TempHome();
+        var project = Path.Combine(temp.Home.Root, "demo-app");
+        Directory.CreateDirectory(project);
+        StatusFile.Write(temp.Home.StatusPath, new StatusSnapshot(
+            new StatusGlobal(0, []),
+            new Dictionary<string, ProjectStatus>(StringComparer.Ordinal)
+            {
+                [ProjectPaths.Key(project)] = new("demo-app", 0, [], Feeds: 3),
+            },
+            Away: false));
+
+        var pre = AgyEvent("PreInvocation");
+        pre["invocationNum"] = 0;
+        pre["workspacePaths"] = new JsonArray(project);
+
+        var parsed = JsonNode.Parse(Hook(temp, pre).Output)!.AsObject();
+        Assert.Contains("💬 3", parsed["injectSteps"]![0]!["systemMessage"]!["systemMessage"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void Antigravity_hooks_manage_activity_and_enforce_active_gates_with_camel_case_output()
+    {
+        using var temp = new TempHome();
+
+        // PreInvocation marks busy; Stop marks idle.
+        var pre = AgyEvent("PreInvocation");
+        pre["invocationNum"] = 0;
+        Assert.Equal("{}", Hook(temp, pre).Output.Trim());
+        Assert.True(SessionActivity.IsBusy(temp.Home, Session, DateTimeOffset.UtcNow));
+
+        Assert.Equal("{}", Hook(temp, AgyEvent("Stop")).Output.Trim());
+        Assert.False(SessionActivity.IsBusy(temp.Home, Session, DateTimeOffset.UtcNow));
+
+        // An active gate denies every tool except ask_question, using Antigravity's strict schema.
+        SessionGates.Write(temp.Home, Session, new SessionGate(MessageId, "sasha", GateState.Pending));
+        var tool = AgyEvent("PreToolUse");
+        tool["toolCall"] = new JsonObject { ["id"] = "tc_1", ["name"] = "run_command" };
+        var denied = JsonNode.Parse(Hook(temp, tool).Output)!.AsObject();
+        Assert.Equal("deny", denied["decision"]!.GetValue<string>());
+        Assert.Contains("ask_question", denied["reason"]!.GetValue<string>());
+        Assert.Null(denied["hookSpecificOutput"]);
+
+        var ask = AgyEvent("PreToolUse");
+        ask["toolCall"] = new JsonObject { ["id"] = "tc_2", ["name"] = "ask_question" };
+        Assert.Equal("{}", Hook(temp, ask).Output.Trim());
+        Assert.True(SessionActivity.IsBusy(temp.Home, Session, DateTimeOffset.UtcNow + TimeSpan.FromHours(6)));
+
+        var postAsk = AgyEvent("PostToolUse");
+        postAsk["toolCall"] = new JsonObject { ["id"] = "tc_2", ["name"] = "ask_question" };
+        Assert.Equal("{}", Hook(temp, postAsk).Output.Trim());
+        Assert.False(SessionActivity.IsBusy(temp.Home, Session, DateTimeOffset.UtcNow + SessionActivity.Stale + TimeSpan.FromMinutes(1)));
+
+        // SessionStart clears stale gate, busy mark, and nudge.
+        SessionNudges.Write(temp.Home, Session, "📨 1 · sasha");
+        Assert.Equal("{}", Hook(temp, AgyEvent("SessionStart")).Output.Trim());
+        Assert.Null(SessionGates.Read(temp.Home, Session));
+        Assert.False(SessionActivity.IsBusy(temp.Home, Session, DateTimeOffset.UtcNow));
+        Assert.Null(SessionNudges.Read(temp.Home, Session));
+    }
+
+    [Fact]
+    public void Antigravity_hook_ignores_an_invalid_conversation_id()
+    {
+        using var temp = new TempHome();
+        var bad = AgyEvent("PreInvocation", conversation: "../../etc");
+        bad["invocationNum"] = 0;
+
+        Assert.Equal((0, ""), Hook(temp, bad));
+        Assert.False(Directory.Exists(temp.Home.NudgesDirectory));
+    }
+
+    [Fact]
+    public void Mcp_server_falls_back_to_antigravity_conversation_id_when_claude_session_id_is_absent()
+    {
+        Assert.Equal("claude-1", McpServer.ResolveSessionId(k => k switch
+        {
+            "CLAUDE_CODE_SESSION_ID" => "claude-1",
+            "ANTIGRAVITY_CONVERSATION_ID" => "agy-1",
+            _ => null,
+        }));
+        Assert.Equal("agy-1", McpServer.ResolveSessionId(k => k == "ANTIGRAVITY_CONVERSATION_ID" ? "agy-1" : null));
+        Assert.Null(McpServer.ResolveSessionId(_ => null));
+    }
 }

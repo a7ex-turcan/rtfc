@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using Rtfc.Cli;
+using Rtfc.Core;
 
 namespace Rtfc.Tests;
 
@@ -166,4 +167,70 @@ public class StatuslineInstallTests
     [InlineData("myrtfc statusline; echo", false)]
     public void A_command_that_runs_rtfcs_segment_among_other_things_calls_rtfc(string command, bool calls) =>
         Assert.Equal(calls, StatuslineSettings.CallsRtfc(command));
+
+    [Fact]
+    public void Install_with_agy_writes_stack_with_default_and_uninstall_removes_it()
+    {
+        using var temp = new TempHome();
+        var settings = Path.Combine(temp.Home.Root, "agy-settings.json");
+        const string original = "{\n  \"agentMode\": \"auto\"\n}\n";
+        File.WriteAllText(settings, original);
+
+        var (code, output, _) = Run("statusline", "install", "--agy", "--settings", settings);
+
+        Assert.Equal(0, code);
+        Assert.Contains("stacked below Antigravity CLI's default bar", output);
+        var written = JsonNode.Parse(File.ReadAllText(settings))!;
+        Assert.Equal("command", written["statusLine"]!["type"]!.GetValue<string>());
+        Assert.Equal("rtfc statusline", written["statusLine"]!["command"]!.GetValue<string>());
+        Assert.True(written["statusLine"]!["stack_with_default"]!.GetValue<bool>());
+        Assert.Null(written["statusLine"]!["refreshInterval"]);
+        Assert.Equal("auto", written["agentMode"]!.GetValue<string>());
+        Assert.Equal(original, File.ReadAllText(StatuslineSettings.BackupPath(settings)));
+
+        (code, output, _) = Run("statusline", "uninstall", "--agy", "--settings", settings);
+        Assert.Equal(0, code);
+        Assert.Contains("Removed the rtfc status line", output);
+        Assert.Null(JsonNode.Parse(File.ReadAllText(settings))!["statusLine"]);
+    }
+
+    [Fact]
+    public void Default_path_for_agy_targets_antigravity_cli_settings()
+    {
+        var expected = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            ".gemini", "antigravity-cli", "settings.json");
+        Assert.Equal(expected, StatuslineSettings.DefaultPath(StatuslineSettings.Target.Antigravity));
+    }
+
+    [Fact]
+    public void Statusline_reads_antigravity_stdin_payload_with_cwd()
+    {
+        using var temp = new TempHome();
+        var project = Path.Combine(temp.Home.Root, "service-a");
+        Directory.CreateDirectory(project);
+        StatusFile.Write(temp.Home.StatusPath, new StatusSnapshot(
+            new StatusGlobal(1, ["claude"]),
+            new Dictionary<string, ProjectStatus>(StringComparer.Ordinal)
+            {
+                [ProjectPaths.Key(project)] = new("service-a", 0, [], Tickets: 3, Pages: 1),
+            },
+            Away: false));
+
+        var payload = new JsonObject
+        {
+            ["cwd"] = project,
+            ["conversation_id"] = "85221dc1-6966-44b4-99fd-f4556a7e62fa",
+            ["model"] = new JsonObject { ["id"] = "gemini-neon", ["display_name"] = "Gemini Neon" },
+        }.ToJsonString();
+
+        var stdout = new StringWriter();
+        var code = Commands.Statusline(
+            new CommandContext(temp.Home, stdout, new StringWriter(), TestContext.Current.CancellationToken),
+            new StringReader(payload),
+            stdinRedirected: true);
+
+        Assert.Equal(0, code);
+        Assert.Equal("📨 1 · claude  🎫 3  📄 1", stdout.ToString().Trim());
+    }
 }

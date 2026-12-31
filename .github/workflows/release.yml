@@ -28,10 +28,11 @@ jobs:
           tag="${GITHUB_REF_NAME#v}"
           csproj=$(sed -nE 's|.*<Version>([^<]+)</Version>.*|\1|p' src/Rtfc/Rtfc.csproj)
           plugin=$(jq -r .version plugin/.claude-plugin/plugin.json)
+          plugin_agy=$(jq -r .version plugin-agy/plugin.json)
           changelog=$(grep -m1 -oE '^## \[[0-9]+\.[0-9]+\.[0-9]+\]' CHANGELOG.md | tr -d '[]# ')
-          echo "tag=$tag csproj=$csproj plugin=$plugin changelog=$changelog"
-          [ "$tag" = "$csproj" ] && [ "$tag" = "$plugin" ] && [ "$tag" = "$changelog" ] || {
-            echo "The tag does not match the version in Rtfc.csproj, plugin.json and CHANGELOG.md."; exit 1; }
+          echo "tag=$tag csproj=$csproj plugin=$plugin plugin_agy=$plugin_agy changelog=$changelog"
+          [ "$tag" = "$csproj" ] && [ "$tag" = "$plugin" ] && [ "$tag" = "$plugin_agy" ] && [ "$tag" = "$changelog" ] || {
+            echo "The tag does not match the version in Rtfc.csproj, plugin.json, plugin-agy/plugin.json and CHANGELOG.md."; exit 1; }
           echo "version=$tag" >> "$GITHUB_OUTPUT"
 
       # The release notes are the changelog section for this version, verbatim.
@@ -105,6 +106,7 @@ jobs:
           # so one download is all a colleague needs.
           find publish -maxdepth 1 -type f ! -name '*.dbg' ! -name '*.pdb' ! -name '*.dsym' -exec cp {} "stage/$name/" \;
           cp -R plugin "stage/$name/plugin"
+          cp -R plugin-agy "stage/$name/plugin-agy"
           # The archive is also a Claude Code marketplace, so `claude plugin marketplace add <dir>` installs the plugin.
           mkdir -p "stage/$name/.claude-plugin" && cp .claude-plugin/marketplace.json "stage/$name/.claude-plugin/"
           cp LICENSE README.md CHANGELOG.md "stage/$name/"

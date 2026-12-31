@@ -140,7 +140,7 @@ public static class EntryPoint
                                       with --stream it keeps running and prints a line per change
           account list | account remove <name>
           sources approve [--project <dir>]
-                                      let the subscriptions in <project>/.claude/rtfc.local.json start polling
+                                      let the subscriptions in <project>/.claude/rtfc.local.json (or .agents/rtfc.local.json) start polling
           project forget <dir>        stop polling a project and drop its source items
 
         look:
@@ -153,11 +153,11 @@ public static class EntryPoint
         plumbing:
           daemon run [--stay] | ensure | status | stop
           daemon always-on [on|off]   start the daemon at login and keep it running with Claude Code closed
-          mcp                         stdio MCP server, launched by Claude Code
+          mcp                         stdio MCP server, launched by Claude Code or Antigravity
           statusline                  the status-bar segment
-          statusline install [--replace] | uninstall
-                                      add it to Claude Code's settings (--settings <file>; default ~/.claude/settings.json)
-          hook                        the plugin's hook, fed Claude Code's event JSON: the accept gate for a contact's message
+          statusline install [--agy] [--replace] | uninstall [--agy]
+                                      add it to Claude Code (~/.claude/settings.json) or Antigravity CLI (--agy, ~/.gemini/antigravity-cli/settings.json); --settings <file> overrides
+          hook                        the plugin's hook, fed Claude Code or Antigravity event JSON
           --version
         """;
 

@@ -19,6 +19,12 @@ public static partial class StatuslineSettings
 
     public const int RefreshSeconds = 5;
 
+    public enum Target
+    {
+        Claude,
+        Antigravity,
+    }
+
     public enum Outcome
     {
         Installed,
@@ -35,13 +41,16 @@ public static partial class StatuslineSettings
     /// <summary><c>Existing</c> is the status line that was there, as its command or, failing that, its JSON.</summary>
     public sealed record Result(Outcome Outcome, string? Existing = null, string? Reason = null);
 
-    /// <summary>Claude Code's user settings: <c>$CLAUDE_CONFIG_DIR/settings.json</c>, else <c>~/.claude/settings.json</c>.</summary>
-    public static string DefaultPath() =>
-        Path.Combine(
+    /// <summary>User settings for the given host: Claude Code (<c>$CLAUDE_CONFIG_DIR/settings.json</c>, else <c>~/.claude/settings.json</c>) or Antigravity CLI (<c>~/.gemini/antigravity-cli/settings.json</c>).</summary>
+    public static string DefaultPath(Target target = Target.Claude) => target switch
+    {
+        Target.Antigravity => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini", "antigravity-cli", "settings.json"),
+        _ => Path.Combine(
             Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR") is { Length: > 0 } dir
                 ? dir
                 : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude"),
-            "settings.json");
+            "settings.json"),
+    };
 
     /// <summary>The copy of the settings as they were before rtfc last changed them.</summary>
     public static string BackupPath(string path) => path + ".rtfc-backup";
@@ -56,7 +65,7 @@ public static partial class StatuslineSettings
     /// </summary>
     public static bool CallsRtfc(string? command) => command is not null && RtfcCall().IsMatch(command);
 
-    public static Result Install(string path, bool replace)
+    public static Result Install(string path, bool replace, Target target = Target.Claude)
     {
         if (!TryRead(path, out var root, out var original, out var reason))
         {
@@ -74,11 +83,20 @@ public static partial class StatuslineSettings
             return new Result(IsRtfc(existing) ? Outcome.AlreadyInstalled : Outcome.OtherStatusLine, existing);
         }
 
-        root["statusLine"] = new JsonObject
+        root["statusLine"] = target switch
         {
-            ["type"] = "command",
-            ["command"] = Command,
-            ["refreshInterval"] = RefreshSeconds,
+            Target.Antigravity => new JsonObject
+            {
+                ["type"] = "command",
+                ["command"] = Command,
+                ["stack_with_default"] = true,
+            },
+            _ => new JsonObject
+            {
+                ["type"] = "command",
+                ["command"] = Command,
+                ["refreshInterval"] = RefreshSeconds,
+            },
         };
         Write(path, root, original);
         return new Result(Outcome.Installed, existing);

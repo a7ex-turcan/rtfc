@@ -32,12 +32,16 @@ public sealed class McpServer(RtfcHome home, TextReader input, TextWriter output
         ?? (Environment.GetEnvironmentVariable("CLAUDE_PROJECT_DIR") is { Length: > 0 } projectDir ? projectDir : Environment.CurrentDirectory);
 
     /// <summary>
-    /// This session's id, <c>CLAUDE_CODE_SESSION_ID</c>, which Claude Code sets for its MCP servers and its shell commands alike
-    /// (checked against 2.1.284). <c>rtfc auto … session</c> run in the session records it, and the lease names it, so the daemon
-    /// knows where to push (spec §7.3). Null outside a session: then nothing is ever pushed here.
+    /// This session's id: <c>CLAUDE_CODE_SESSION_ID</c> in Claude Code or <c>ANTIGRAVITY_CONVERSATION_ID</c> in Antigravity.
+    /// <c>rtfc auto … session</c> run in a Claude Code session records it, and the lease names it, so the daemon knows where
+    /// to push (spec §7.3). Null outside a session: then nothing is ever pushed here.
     /// </summary>
-    private readonly string? _session = session
-        ?? (Environment.GetEnvironmentVariable("CLAUDE_CODE_SESSION_ID") is { Length: > 0 } id ? id : null);
+    private readonly string? _session = session ?? ResolveSessionId(Environment.GetEnvironmentVariable);
+
+    internal static string? ResolveSessionId(Func<string, string?> getEnv) =>
+        getEnv("CLAUDE_CODE_SESSION_ID") is { Length: > 0 } claudeId ? claudeId
+        : getEnv("ANTIGRAVITY_CONVERSATION_ID") is { Length: > 0 } agyId ? agyId
+        : null;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private DaemonLease? _lease;
 

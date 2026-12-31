@@ -97,4 +97,54 @@ public class SubscriptionsFileTests
 
         Assert.Equal("""{"a":null,"b":[{"a":"x","z":1}]}""", SubscriptionsFile.Canonical(node));
     }
+
+    [Fact]
+    public void Agents_subscriptions_file_is_read_when_claude_file_is_absent()
+    {
+        using var temp = new TempHome();
+        var project = Path.Combine(temp.Home.Root, "repo");
+        Directory.CreateDirectory(Path.Combine(project, ".agents"));
+        File.WriteAllText(SubscriptionsFile.AgentsPathFor(project), """{"sources":[{"account":"teams"}]}""");
+
+        var document = SubscriptionsFile.Read(project);
+
+        Assert.NotNull(document);
+        Assert.Null(document.Error);
+        var entry = Assert.Single(document.Sources);
+        Assert.Equal("teams", entry.Account);
+    }
+
+    [Fact]
+    public void Both_claude_and_agents_subscription_files_together_report_an_error()
+    {
+        using var temp = new TempHome();
+        var project = Path.Combine(temp.Home.Root, "repo");
+        Directory.CreateDirectory(Path.Combine(project, ".claude"));
+        Directory.CreateDirectory(Path.Combine(project, ".agents"));
+        File.WriteAllText(SubscriptionsFile.PathFor(project), """{"sources":[{"account":"jira"}]}""");
+        File.WriteAllText(SubscriptionsFile.AgentsPathFor(project), """{"sources":[{"account":"teams"}]}""");
+
+        var document = SubscriptionsFile.Read(project);
+
+        Assert.NotNull(document);
+        Assert.NotNull(document.Error);
+        Assert.Contains(".claude/rtfc.local.json", document.Error);
+        Assert.Contains(".agents/rtfc.local.json", document.Error);
+        Assert.Empty(document.Sources);
+    }
+
+    [Fact]
+    public void Broken_agents_subscriptions_file_names_its_own_path_in_the_error()
+    {
+        using var temp = new TempHome();
+        var project = Path.Combine(temp.Home.Root, "repo");
+        Directory.CreateDirectory(Path.Combine(project, ".agents"));
+        File.WriteAllText(SubscriptionsFile.AgentsPathFor(project), "not json");
+
+        var document = SubscriptionsFile.Read(project);
+
+        Assert.NotNull(document);
+        Assert.NotNull(document.Error);
+        Assert.Contains(".agents/rtfc.local.json", document.Error);
+    }
 }

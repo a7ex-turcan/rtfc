@@ -1,0 +1,10 @@
+{
+  "name": "rtfc",
+  "version": "0.18.1",
+  "description": "Relay Tool For Contacts: message between people's Claude Code and Antigravity sessions, with a parked inbox and third-party notifications (Jira, Confluence, Bitbucket, GitHub, and feeds).",
+  "author": {
+    "name": "Alex Turcan"
+  },
+  "homepage": "https://github.com/a7ex-turcan/rtfc",
+  "repository": "https://github.com/a7ex-turcan/rtfc"
+}
