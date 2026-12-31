@@ -246,6 +246,28 @@ public class DaemonTests
         var secondResp = output.Text.Split('\n').Single(l => l.Contains("\"id\":3", StringComparison.Ordinal));
         Assert.Contains("No source subscriptions", secondResp);
 
+        // An empty or failed roots/list registers nothing (never falls back to the language server's cwd).
+        var emptyInput = new System.IO.Pipelines.Pipe();
+        var emptyOutput = new LockedWriter();
+        var emptyMcp = Task.Run(() => new McpServer(temp.Home, new StreamReader(emptyInput.Reader.AsStream()), emptyOutput, new StringWriter(), environment: _ => null).RunAsync(Ct), Ct);
+        await WaitUntilAsync(async () => (await client.TryStatusAsync(Ct))?.Leases == 2);
+        var emptyWriter = new StreamWriter(emptyInput.Writer.AsStream()) { AutoFlush = true };
+        await emptyWriter.WriteLineAsync("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"roots":{"listChanged":true}},"clientInfo":{"name":"antigravity-client","version":"v1.0.0"}}}""");
+        await emptyWriter.WriteLineAsync("""{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}""");
+        await WaitUntilAsync(() => Task.FromResult(emptyOutput.Text.Contains("\"roots/list\"", StringComparison.Ordinal)));
+        await emptyWriter.WriteLineAsync("""{"jsonrpc":"2.0","id":"rtfc-roots-1","result":{"roots":[]}}""");
+        await emptyWriter.WriteLineAsync("""{"jsonrpc":"2.0","id":2,"method":"ping"}""");
+        await WaitUntilAsync(() => Task.FromResult(emptyOutput.Text.Contains("\"id\":2", StringComparison.Ordinal)));
+        await emptyInput.Writer.CompleteAsync();
+        await emptyMcp.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+
+        // Only payments-api and billing-ui were registered, never Environment.CurrentDirectory.
+        using (var db = Rtfc.Storage.Database.Open(temp.Home.DatabasePath))
+        {
+            var registered = db.ListProjects().Select(p => p.Name).Order(StringComparer.Ordinal).ToArray();
+            Assert.Equal(["billing-ui", "payments-api"], registered);
+        }
+
         await input.Writer.CompleteAsync();
         await mcp.WaitAsync(TimeSpan.FromSeconds(10), Ct);
         await client.ShutdownAsync(Ct);

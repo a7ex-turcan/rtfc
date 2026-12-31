@@ -139,12 +139,15 @@ public sealed class McpServer(
         var parameters = request["params"] as JsonObject;
         if (method is null)
         {
-            if (id is not null && _pendingRootsRequestId is not null
-                && id is JsonValue idValue && idValue.TryGetValue<string>(out var responseId)
-                && responseId == _pendingRootsRequestId)
+            if (id is JsonValue idValue && idValue.TryGetValue<string>(out var responseId)
+                && responseId.StartsWith("rtfc-roots-", StringComparison.Ordinal))
             {
-                _pendingRootsRequestId = null;
-                await HandleRootsResponseAsync(request, cancellationToken).ConfigureAwait(false);
+                if (responseId == _pendingRootsRequestId)
+                {
+                    _pendingRootsRequestId = null;
+                    await HandleRootsResponseAsync(request, cancellationToken).ConfigureAwait(false);
+                }
+
                 return null;
             }
 
@@ -227,20 +230,21 @@ public sealed class McpServer(
 
     private async Task HandleRootsResponseAsync(JsonObject response, CancellationToken cancellationToken)
     {
-        if (response["result"]?["roots"] is JsonArray roots)
+        if (response["result"]?["roots"] is not JsonArray roots)
         {
-            foreach (var entry in roots.OfType<JsonObject>())
-            {
-                if (TryParseRootPath(entry["uri"]?.GetValue<string>(), out var path))
-                {
-                    _directory = path;
-                    break;
-                }
-            }
+            return;
         }
 
-        _directoryKnown = true;
-        await RegisterCurrentProjectAsync(cancellationToken).ConfigureAwait(false);
+        foreach (var entry in roots.OfType<JsonObject>())
+        {
+            if (TryParseRootPath(entry["uri"]?.GetValue<string>(), out var path))
+            {
+                _directory = path;
+                _directoryKnown = true;
+                await RegisterCurrentProjectAsync(cancellationToken).ConfigureAwait(false);
+                return;
+            }
+        }
     }
 
     internal static bool TryParseRootPath(string? uri, out string path)

@@ -558,7 +558,7 @@ public class HookTests
     }
 
     [Fact]
-    public void Antigravity_hooks_manage_activity_and_enforce_active_gates_with_camel_case_output()
+    public void Antigravity_hooks_track_session_activity_and_clear_nudges_on_start()
     {
         using var temp = new TempHome();
 
@@ -571,29 +571,10 @@ public class HookTests
         Assert.Equal("{}", Hook(temp, AgyEvent("Stop")).Output.Trim());
         Assert.False(SessionActivity.IsBusy(temp.Home, Session, DateTimeOffset.UtcNow));
 
-        // An active gate denies every tool except ask_question, using Antigravity's strict schema.
-        SessionGates.Write(temp.Home, Session, new SessionGate(MessageId, "sasha", GateState.Pending));
-        var tool = AgyEvent("PreToolUse");
-        tool["toolCall"] = new JsonObject { ["id"] = "tc_1", ["name"] = "run_command" };
-        var denied = JsonNode.Parse(Hook(temp, tool).Output)!.AsObject();
-        Assert.Equal("deny", denied["decision"]!.GetValue<string>());
-        Assert.Contains("ask_question", denied["reason"]!.GetValue<string>());
-        Assert.Null(denied["hookSpecificOutput"]);
-
-        var ask = AgyEvent("PreToolUse");
-        ask["toolCall"] = new JsonObject { ["id"] = "tc_2", ["name"] = "ask_question" };
-        Assert.Equal("{}", Hook(temp, ask).Output.Trim());
-        Assert.True(SessionActivity.IsBusy(temp.Home, Session, DateTimeOffset.UtcNow + TimeSpan.FromHours(6)));
-
-        var postAsk = AgyEvent("PostToolUse");
-        postAsk["toolCall"] = new JsonObject { ["id"] = "tc_2", ["name"] = "ask_question" };
-        Assert.Equal("{}", Hook(temp, postAsk).Output.Trim());
-        Assert.False(SessionActivity.IsBusy(temp.Home, Session, DateTimeOffset.UtcNow + SessionActivity.Stale + TimeSpan.FromMinutes(1)));
-
-        // SessionStart clears stale gate, busy mark, and nudge.
+        // SessionStart clears stale busy mark and nudge set.
+        SessionActivity.MarkBusy(temp.Home, Session);
         SessionNudges.WriteKeys(temp.Home, Session, ["m:01A"]);
         Assert.Equal("{}", Hook(temp, AgyEvent("SessionStart")).Output.Trim());
-        Assert.Null(SessionGates.Read(temp.Home, Session));
         Assert.False(SessionActivity.IsBusy(temp.Home, Session, DateTimeOffset.UtcNow));
         Assert.Empty(SessionNudges.ReadKeys(temp.Home, Session));
     }
@@ -675,5 +656,27 @@ public class HookTests
         var rootsReq = JsonNode.Parse(lines[1])!.AsObject();
         Assert.Equal("roots/list", rootsReq["method"]!.GetValue<string>());
         Assert.Equal("rtfc-roots-1", rootsReq["id"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task Mcp_server_silently_drops_stale_roots_responses_without_sending_an_error()
+    {
+        using var temp = new TempHome();
+        var output = new StringWriter();
+        var stale = """{"jsonrpc":"2.0","id":"rtfc-roots-1","result":{"roots":[]}}""";
+        var latest = """{"jsonrpc":"2.0","id":"rtfc-roots-2","result":{"roots":[]}}""";
+        var input = new StringReader(string.Join('\n',
+            """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"roots":{"listChanged":true}},"clientInfo":{"name":"antigravity-client","version":"v1.0.0"}}}""",
+            """{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}""",
+            """{"jsonrpc":"2.0","method":"notifications/roots/list_changed","params":{}}""",
+            stale,
+            latest) + "\n");
+
+        await new McpServer(temp.Home, input, output, new StringWriter(), environment: _ => null).RunAsync(Ct);
+
+        var lines = output.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        // Only: initialize result, roots/list #1, roots/list #2 — zero JSON-RPC error frames.
+        Assert.Equal(3, lines.Length);
+        Assert.DoesNotContain("\"error\"", output.ToString(), StringComparison.Ordinal);
     }
 }

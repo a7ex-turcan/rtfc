@@ -853,16 +853,16 @@ public static class Commands
 
     /// <summary>
     /// Antigravity lifecycle hooks (spec §9.5): camelCase protojson payloads (<c>conversationId</c>, <c>hookEventName</c>).
-    /// <c>PreInvocation</c> marks the conversation busy on turn start (<c>invocationNum == 0</c>) and injects a debounced
-    /// inbox notice whenever <c>status.json</c> shows new waiting items or warnings; <c>PreToolUse</c> honors any active
-    /// accept gate; <c>SessionStart</c> and <c>Stop</c> clear transient state. Always emits valid strict protojson.
+    /// <c>PreInvocation</c> marks the conversation busy on turn start (<c>invocationNum == 0</c>) and injects a token-debounced
+    /// inbox notice whenever <c>status.json</c> carries unseen waiting items or warnings; <c>PreToolUse</c> forces approval
+    /// (<c>force_ask</c>) on rtfc's outbound <c>send</c> and <c>inbox_reply</c> MCP calls; <c>SessionStart</c> and <c>Stop</c>
+    /// clear transient state. Always emits valid strict protojson.
     /// </summary>
     private static void HandleAntigravityHook(CommandContext ctx, JsonElement root, string conversationId, string eventName)
     {
         switch (eventName)
         {
             case "SessionStart":
-                SessionGates.Clear(ctx.Home, conversationId);
                 SessionActivity.MarkIdle(ctx.Home, conversationId);
                 SessionNudges.Clear(ctx.Home, conversationId);
                 ctx.Out.WriteLine("{}");
@@ -921,44 +921,22 @@ public static class Commands
                 return;
 
             case "PreToolUse":
+                if (IsOutboundRtfcMcpCall(root, AntigravityToolName(root)))
                 {
-                    var toolName = AntigravityToolName(root);
-                    if (toolName == "ask_question")
+                    ctx.Out.WriteLine(new JsonObject
                     {
-                        SessionActivity.MarkAsking(ctx.Home, conversationId);
-                        ctx.Out.WriteLine("{}");
-                    }
-                    else if (SessionGates.Read(ctx.Home, conversationId) is { State: not GateState.Accepted } gate)
-                    {
-                        ctx.Out.WriteLine(AntigravityDeny(gate));
-                    }
-                    else if (IsOutboundRtfcMcpCall(root, toolName))
-                    {
-                        ctx.Out.WriteLine(new JsonObject
-                        {
-                            ["decision"] = "force_ask",
-                            ["reason"] = "Review the exact message text before rtfc sends it.",
-                        }.ToJsonString());
-                    }
-                    else
-                    {
-                        ctx.Out.WriteLine("{}");
-                    }
-
-                    return;
+                        ["decision"] = "force_ask",
+                        ["reason"] = "Review the exact message text before rtfc sends it.",
+                    }.ToJsonString());
+                }
+                else
+                {
+                    ctx.Out.WriteLine("{}");
                 }
 
-            case "PostToolUse":
-                if (AntigravityToolName(root) == "ask_question")
-                {
-                    SessionActivity.MarkBusy(ctx.Home, conversationId);
-                }
-
-                ctx.Out.WriteLine("{}");
                 return;
 
             case "Stop":
-                SessionGates.Clear(ctx.Home, conversationId);
                 SessionActivity.MarkIdle(ctx.Home, conversationId);
                 ctx.Out.WriteLine("{}");
                 return;
@@ -1072,22 +1050,6 @@ public static class Commands
         root.ValueKind == JsonValueKind.Object && root.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var number)
             ? number
             : null;
-
-    private static string AntigravityDeny(SessionGate gate)
-    {
-        var what = gate.Mixed ? "what rtfc pushed into this turn" : gate.Kind == InboxKind.Source ? $"the {gate.From} item" : $"{gate.From}'s message";
-        var reason = gate switch
-        {
-            { State: GateState.Declined } => $"rtfc: the user declined {what}, so tools stay blocked until this turn ends. Tell the user and stop.",
-            { Mixed: true } => "rtfc: another rtfc item arrived while this turn was still going, so every tool but ask_question is blocked again. Give the user "
-                + "the gist of what arrived and ask them with ask_question, options \"Accept\" and \"Decline\".",
-            { Kind: InboxKind.Source } => $"rtfc: {what} has not been accepted by the user, so every tool but ask_question is blocked. Give the user the gist and ask "
-                + "them with ask_question which action to take, with \"Later\" and \"Nothing to do\" as options; when they pick an action, ask \"Accept\" or \"Decline\" for it.",
-            _ => $"rtfc: {what} has not been accepted by the user, so every tool but ask_question is blocked. "
-                + "Give the user the gist and ask them with ask_question, options \"Accept\" and \"Decline\".",
-        };
-        return new JsonObject { ["decision"] = "deny", ["reason"] = reason }.ToJsonString();
-    }
 
     private static async Task HandleClaudeHookAsync(CommandContext ctx, JsonElement root, string session)
     {

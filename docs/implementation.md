@@ -620,3 +620,6 @@ block per version.
 - **One device per person** until Phase 5; `Receive` refuses messages from a device it
   does not know.
 - **Sessions are not reused across live sends.**
+- **Antigravity multi-root workspaces:** `McpServer` uses the first `file://` URI returned by
+  `roots/list`. In a multi-root workspace, the remaining folders' projects are not registered
+  from that session, so project-scoped `inbox_list` and `sources` reflect only the first root.
