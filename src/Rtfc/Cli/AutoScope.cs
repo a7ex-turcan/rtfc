@@ -26,7 +26,9 @@ public static class AutoScope
                 ? $"{directory} is your home folder or contains it"
                 : ProjectPaths.Contains(ProjectPaths.Key(Path.Combine(homeDirectory, ".claude")), key)
                     ? $"{directory} is inside ~/.claude, next to your keys and credentials"
-                    : null;
+                    : ProjectPaths.Contains(ProjectPaths.Key(Path.Combine(homeDirectory, ".gemini")), key)
+                        ? $"{directory} is inside ~/.gemini, next to your Antigravity settings and credentials"
+                        : null;
         if (refusal is null)
         {
             return directory;

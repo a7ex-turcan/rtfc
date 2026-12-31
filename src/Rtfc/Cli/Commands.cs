@@ -823,6 +823,15 @@ public static class Commands
             return 2;
         }
 
+        var headlessScope = Environment.GetEnvironmentVariable(AgyProcessRunner.ScopeEnvironmentVariable);
+        var headlessAllowlist = Environment.GetEnvironmentVariable(AgyProcessRunner.AllowlistEnvironmentVariable);
+        if (!string.IsNullOrEmpty(headlessScope) || !string.IsNullOrEmpty(headlessAllowlist))
+        {
+            var raw = await stdin.ReadToEndAsync(ctx.CancellationToken).ConfigureAwait(false);
+            HandleAntigravityHeadlessHook(ctx, raw, headlessScope, headlessAllowlist);
+            return 0;
+        }
+
         JsonDocument document;
         try
         {
@@ -853,13 +862,14 @@ public static class Commands
 
     /// <summary>
     /// Antigravity lifecycle hooks (spec §9.5): camelCase protojson payloads (<c>conversationId</c>, <c>hookEventName</c>).
-    /// <c>PreInvocation</c> marks the conversation busy on turn start (<c>invocationNum == 0</c>) and injects a token-debounced
-    /// inbox notice whenever <c>status.json</c> carries unseen waiting items or warnings; <c>PreToolUse</c> forces approval
-    /// (<c>force_ask</c>) on rtfc's outbound <c>send</c> and <c>inbox_reply</c> MCP calls; <c>SessionStart</c> and <c>Stop</c>
-    /// clear transient state. Always emits valid strict protojson.
+    /// <c>PreInvocation</c> marks the conversation busy on turn start (<c>invocationNum == 0</c>) and injects a
+    /// token-debounced inbox notice whenever <c>status.json</c> carries unseen waiting items or warnings; <c>PreToolUse</c>
+    /// forces approval (<c>force_ask</c>) on rtfc's outbound <c>send</c> and <c>inbox_reply</c> MCP calls; <c>SessionStart</c>
+    /// and <c>Stop</c> clear transient state. Always emits valid strict protojson.
     /// </summary>
     private static void HandleAntigravityHook(CommandContext ctx, JsonElement root, string conversationId, string eventName)
     {
+
         switch (eventName)
         {
             case "SessionStart":
@@ -944,6 +954,123 @@ public static class Commands
             default:
                 ctx.Out.WriteLine("{}");
                 return;
+        }
+    }
+
+    private static readonly HashSet<string> AllowedReadFileArgs = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Path", "StartLine", "EndLine", "ByteOffset",
+        "ImageOptions", "DocumentOptions", "SpreadsheetOptions", "AudioOptions", "VideoOptions",
+    };
+
+    /// <summary>
+    /// Fail-closed guard for headless <c>agy</c> auto-answer runs (spec §7.3, §9.5): runs before any conversation-id
+    /// check, denies unparseable or unexpected hook payloads, denies every tool except <c>read_file</c> with its verified
+    /// argument schema, verifies canonical path containment and exact allowlist membership, and suppresses inbox nudges.
+    /// </summary>
+    internal static void HandleAntigravityHeadlessHook(CommandContext ctx, string rawPayload, string? scope, string? allowlistPath = null)
+    {
+        void Deny(string reason) => ctx.Out.WriteLine(new JsonObject
+        {
+            ["decision"] = "deny",
+            ["reason"] = reason,
+        }.ToJsonString());
+
+        JsonDocument document;
+        try
+        {
+            document = JsonDocument.Parse(rawPayload);
+        }
+        catch (JsonException)
+        {
+            Deny("rtfc headless: invalid hook payload.");
+            return;
+        }
+
+        using (document)
+        {
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                Deny("rtfc headless: hook payload must be a JSON object.");
+                return;
+            }
+
+            var eventName = StringProperty(root, "hookEventName");
+            if (string.IsNullOrEmpty(eventName))
+            {
+                Deny("rtfc headless: missing hookEventName.");
+                return;
+            }
+
+            if (eventName is "PreInvocation" or "SessionStart" or "SessionEnd" or "Stop" or "PostToolUse")
+            {
+                ctx.Out.WriteLine("{}");
+                return;
+            }
+
+            if (eventName != "PreToolUse")
+            {
+                Deny($"rtfc headless: unexpected hook event '{eventName}'.");
+                return;
+            }
+
+            var toolName = AntigravityToolName(root);
+            if (toolName != "read_file")
+            {
+                Deny("rtfc headless auto-answer only allows read_file.");
+                return;
+            }
+
+            if (!root.TryGetProperty("toolCall", out var call) || call.ValueKind != JsonValueKind.Object
+                || !call.TryGetProperty("args", out var args) || args.ValueKind != JsonValueKind.Object)
+            {
+                Deny("rtfc headless: read_file arguments are missing or invalid.");
+                return;
+            }
+
+            string? path = null;
+            var pathKeys = 0;
+            foreach (var prop in args.EnumerateObject())
+            {
+                if (!AllowedReadFileArgs.Contains(prop.Name))
+                {
+                    Deny($"rtfc headless: unexpected argument '{prop.Name}' in read_file.");
+                    return;
+                }
+
+                if (string.Equals(prop.Name, "Path", StringComparison.OrdinalIgnoreCase))
+                {
+                    pathKeys++;
+                    if (prop.Value.ValueKind != JsonValueKind.String)
+                    {
+                        Deny("rtfc headless: read_file Path must be a string.");
+                        return;
+                    }
+
+                    path = prop.Value.GetString();
+                }
+            }
+
+            if (pathKeys != 1)
+            {
+                Deny("rtfc headless: read_file must specify exactly one Path argument.");
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(scope) || string.IsNullOrWhiteSpace(allowlistPath))
+            {
+                Deny("rtfc headless: both scope and allowlist must be configured.");
+                return;
+            }
+
+            if (!AgyProcessRunner.IsAllowedPath(scope, path, allowlistPath, out var reason))
+            {
+                Deny(reason ?? "rtfc headless: path is not allowed.");
+                return;
+            }
+
+            ctx.Out.WriteLine("{}");
         }
     }
 

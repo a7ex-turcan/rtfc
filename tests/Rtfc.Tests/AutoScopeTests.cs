@@ -39,5 +39,9 @@ public class AutoScopeTests
         Assert.Null(AutoScope.Default(null, Path.Combine(Home, ".claude", "rtfc"), Home, out var claude));
         Assert.Contains("~/.claude", claude);
         Assert.NotNull(AutoScope.Default(null, Path.Combine(Home, ".claude-notes"), Home, out _));
+
+        Assert.Null(AutoScope.Default(null, Path.Combine(Home, ".gemini", "config"), Home, out var gemini));
+        Assert.Contains("~/.gemini", gemini);
+        Assert.NotNull(AutoScope.Default(null, Path.Combine(Home, ".gemini-notes"), Home, out _));
     }
 }

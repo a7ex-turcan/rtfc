@@ -22,6 +22,13 @@ below as its notes. GitHub Releases only: rtfc is not on NuGet, by decision.
 
 ### Added
 
+- Headless auto-answer powered by Antigravity (`"headlessRunner": "agy"` in `config.json`,
+  with optional `"agyPath"` and `"agyModel"`), using a bundled read-only `rtfc-headless`
+  custom agent (`plugin-agy/agents/rtfc-headless/`), `--settings` permission denies, OS
+  path canonicalization (`realpath` / `GetFinalPathNameByHandleW`), and a fail-closed
+  `PreToolUse` hook enforcing exact membership in a pre-built safe file allowlist passed
+  in a fenced `<workspace_files>` block over `stream-json` stdin. `rtfc auto … headless`
+  without `--scope` now also refuses `~/.gemini`.
 - Native Antigravity (`agy`) plugin bundle at `plugin-agy/` (`plugin.json`, `mcp_config.json`,
   root `hooks.json`, `rules/AGENTS.md`, and read-only `rtfc-contacts`, `rtfc-inbox`, and
   `rtfc-sources` skills), keeping all management commands unconditionally CLI-only.
