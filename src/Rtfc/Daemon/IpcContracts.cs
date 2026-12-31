@@ -19,6 +19,7 @@ public static class IpcRoutes
     public const string Outbox = "/v1/outbox";
     public const string Away = "/v1/away";
     public const string Projects = "/v1/projects";
+    public const string Sessions = "/v1/sessions";
     public const string Hints = "/v1/hints";
     public const string Sources = "/v1/sources";
     public const string SourcesApprove = "/v1/sources/approve";
@@ -31,6 +32,7 @@ public static class IpcRoutes
     public static string InboxDismiss(string id) => $"{Inbox}/{Uri.EscapeDataString(id)}/dismiss";
     public static string InboxGate(string id) => $"{Inbox}/{Uri.EscapeDataString(id)}/gate";
     public static string InboxShown(string id) => $"{Inbox}/{Uri.EscapeDataString(id)}/shown";
+    public static string InboxUnshown(string id) => $"{Inbox}/{Uri.EscapeDataString(id)}/unshown";
 
     // Management (spec §9.3). On the user-only socket, reached by the CLI; never an MCP tool.
     public static string ContactAuto(string handle) => $"{Contacts}/{Uri.EscapeDataString(handle)}/auto";
@@ -57,8 +59,8 @@ public sealed record DaemonStatus(
 /// <summary><c>From</c> is the sending session's directory (spec §7.6); <c>Project</c> names one of the recipient's projects.</summary>
 public sealed record SendRequest(string To, string Text, bool Leave = false, string? Project = null, string? From = null);
 
-/// <summary><c>Session</c> is the Claude Code session registering (spec §10.4), so source items in session mode know where it is open.</summary>
-public sealed record ProjectRequest(string Directory, string? Session = null);
+/// <summary><c>Session</c> is the interactive session registering (spec §10.4), and <c>Client</c> names the host (<c>claude</c> or <c>agy</c>).</summary>
+public sealed record ProjectRequest(string Directory, string? Session = null, string? Client = null);
 
 public sealed record ToggleRequest(bool On);
 
@@ -77,6 +79,9 @@ public sealed record GateRequest(bool Accepted, string? Outcome = null);
 /// <summary>From the plugin's hook: a pushed item became a prompt in this session, so the session shows rtfc's pushes (spec §7.3).</summary>
 public sealed record ShownRequest(string Session);
 
+/// <summary>From <c>rtfc listen</c>: waking the Antigravity conversation failed, so the push was not delivered and stays in the inbox.</summary>
+public sealed record UnshownRequest(string Session, string? Reason = null);
+
 /// <summary>A third-party account's public half (spec §10.5). The token never travels here: the CLI wrote it to a file.</summary>
 public sealed record AccountRequest(string Name, string Type, string BaseUrl, string Login, string? AccountId, bool Stream = false);
 
@@ -93,6 +98,7 @@ public sealed record IpcError(string Error);
 [JsonSerializable(typeof(AutoRequest))]
 [JsonSerializable(typeof(GateRequest))]
 [JsonSerializable(typeof(ShownRequest))]
+[JsonSerializable(typeof(UnshownRequest))]
 [JsonSerializable(typeof(AccountRequest))]
 [JsonSerializable(typeof(AccountView[]))]
 [JsonSerializable(typeof(SourceView[]))]
@@ -110,6 +116,7 @@ public sealed record IpcError(string Error);
 [JsonSerializable(typeof(InboxListing))]
 [JsonSerializable(typeof(ProjectRequest))]
 [JsonSerializable(typeof(ProjectView))]
+[JsonSerializable(typeof(OpenSessionView[]))]
 [JsonSerializable(typeof(InboxOpened))]
 [JsonSerializable(typeof(InviteResult))]
 [JsonSerializable(typeof(AcceptResult))]

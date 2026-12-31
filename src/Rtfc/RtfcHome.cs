@@ -40,6 +40,9 @@ public sealed class RtfcHome
     /// <summary>One small file per Antigravity conversation recording the last inbox summary nudged by its PreInvocation hook (spec §9.5).</summary>
     public string NudgesDirectory => Path.Combine(Root, "nudges");
 
+    /// <summary>Private per-conversation directory holding pushed Antigravity payloads off the command line until PreInvocation claims them (spec §9.5).</summary>
+    public string PushesDirectory => Path.Combine(Root, "pushes");
+
     /// <summary>One private file per third-party account, holding its token (spec §10.5).</summary>
     public string AccountsDirectory => Path.Combine(KeysDirectory, "accounts");
 
@@ -60,7 +63,7 @@ public sealed class RtfcHome
         CreatePrivateDirectory(AccountsDirectory);
     }
 
-    private static void CreatePrivateDirectory(string path)
+    internal static void CreatePrivateDirectory(string path)
     {
         Directory.CreateDirectory(path);
         if (!OperatingSystem.IsWindows())

@@ -251,9 +251,11 @@ public static class DaemonHost
                 return Results.Json(new IpcError("A JSON body with 'directory' is required."), IpcJson.Default.IpcError, statusCode: 400);
             }
 
-            var project = node.RegisterProject(request.Directory, request.Session);
+            var project = node.RegisterProject(request.Directory, request.Session, request.Client);
             return Results.Json(new ProjectView(project.Name, ProjectPaths.Root(request.Directory)), IpcJson.Default.ProjectView);
         });
+
+        app.MapGet(IpcRoutes.Sessions, IResult () => Results.Json(node.OpenSessions(), IpcJson.Default.OpenSessionViewArray));
 
         app.MapPost(IpcRoutes.Inbox + "/{id}/open", IResult (string id) =>
             node.Open(id) is { } opened
@@ -300,6 +302,18 @@ public static class DaemonHost
             }
 
             node.PushShown(request.Session, id);
+            return Results.StatusCode(204);
+        });
+
+        app.MapPost(IpcRoutes.Inbox + "/{id}/unshown", async Task<IResult> (string id, HttpContext context) =>
+        {
+            var request = await context.Request.ReadFromJsonAsync(IpcJson.Default.UnshownRequest, context.RequestAborted);
+            if (request is null || string.IsNullOrEmpty(request.Session))
+            {
+                return Results.Json(new IpcError("A JSON body with 'session' is required."), IpcJson.Default.IpcError, statusCode: 400);
+            }
+
+            node.PushDeliveryFailed(request.Session, id, request.Reason);
             return Results.StatusCode(204);
         });
 

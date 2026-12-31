@@ -606,6 +606,32 @@ public class HookTests
             var parsed = JsonNode.Parse(Hook(temp, ev).Output)!.AsObject();
             Assert.Equal(expected, parsed["decision"]?.GetValue<string>());
         }
+
+        // Eager/direct mcp_* tool names, including bare "mcp_send" / "mcp_inbox_reply" with no server segment (no crash).
+        foreach (var (toolName, expected) in new (string, string?)[]
+        {
+            ("mcp_rtfc_rtfc_send", "force_ask"),
+            ("mcp_rtfc_rtfc_inbox_reply", "force_ask"),
+            ("mcp_rtfc_send", "force_ask"),
+            ("mcp_rtfc_inbox_reply", "force_ask"),
+            ("mcp_rtfc_inbox_list", null),
+            ("mcp_other_send", null),
+            ("mcp_send", null),
+            ("mcp_inbox_reply", null),
+            ("mcp_", null),
+        })
+        {
+            var ev = AgyEvent("PreToolUse");
+            ev["toolCall"] = new JsonObject
+            {
+                ["id"] = "tc_eager",
+                ["name"] = toolName,
+                ["args"] = new JsonObject(),
+            };
+
+            var parsed = JsonNode.Parse(Hook(temp, ev).Output)!.AsObject();
+            Assert.Equal(expected, parsed["decision"]?.GetValue<string>());
+        }
     }
 
     [Fact]
@@ -810,5 +836,217 @@ public class HookTests
             Environment.SetEnvironmentVariable(AgyProcessRunner.ScopeEnvironmentVariable, prevScope);
             Environment.SetEnvironmentVariable(AgyProcessRunner.AllowlistEnvironmentVariable, prevAllow);
         }
+    }
+
+    private static JsonObject AgyAskPre(string conversation, params string[] options)
+    {
+        var ev = AgyEvent("PreToolUse", conversation);
+        var opts = new JsonArray([.. options.Select(o => (JsonNode)o)]);
+        ev["toolCall"] = new JsonObject
+        {
+            ["id"] = "tc_ask",
+            ["name"] = "ask_question",
+            ["args"] = new JsonObject
+            {
+                ["questions"] = new JsonArray(new JsonObject
+                {
+                    ["question"] = "Do what sasha asks?",
+                    ["options"] = opts,
+                }),
+            },
+        };
+        return ev;
+    }
+
+    private static JsonObject AgyAskPost(string result, string error = "", string conversation = Session)
+    {
+        var ev = AgyEvent("PostToolUse", conversation);
+        ev["error"] = error;
+        ev["result"] = result;
+        ev["toolCall"] = new JsonObject
+        {
+            ["id"] = "tc_ask",
+            ["name"] = "ask_question",
+            ["args"] = new JsonObject
+            {
+                ["questions"] = new JsonArray(new JsonObject
+                {
+                    ["question"] = "Do what sasha asks?",
+                    ["options"] = new JsonArray((JsonNode)"Accept", (JsonNode)"Decline"),
+                }),
+            },
+        };
+        return ev;
+    }
+
+    [Fact]
+    public void Antigravity_accept_gate_blocks_all_tools_and_subagents_validates_ask_question_and_lifts_on_accept()
+    {
+        using var temp = new TempHome();
+        SessionGates.Write(temp.Home, Session, new SessionGate(MessageId, "sasha", GateState.Pending));
+        StatusFile.Write(temp.Home.StatusPath, new StatusSnapshot(new StatusGlobal(1, ["sasha"], Attention: ["m:" + MessageId]), [], Away: false));
+
+        // PreInvocation skips inbox nudges while a pushed item's gate is active.
+        var pre = AgyEvent("PreInvocation");
+        pre["invocationNum"] = 0;
+        Assert.Equal("{}", Hook(temp, pre).Output.Trim());
+
+        // Every tool except ask_question is denied with strict Antigravity protojson (no hookSpecificOutput).
+        foreach (var tool in new[] { "run_command", "write_file", "edit_file", "read_file", "call_mcp_tool", "mcp_rtfc_rtfc_inbox_reply", "invoke_subagent" })
+        {
+            var ev = AgyEvent("PreToolUse");
+            ev["toolCall"] = new JsonObject { ["id"] = "tc", ["name"] = tool, ["args"] = new JsonObject() };
+            var res = JsonNode.Parse(Hook(temp, ev).Output)!.AsObject();
+            Assert.Equal("deny", res["decision"]!.GetValue<string>());
+            Assert.Null(res["hookSpecificOutput"]);
+            Assert.Contains("ask_question", res["reason"]!.GetValue<string>());
+        }
+
+        // A subagent under the gated rootConversationId cannot run tools or prompt with ask_question on the root's behalf.
+        var subAsk = AgyAskPre("subagent-child-1", "Accept", "Decline");
+        subAsk["rootConversationId"] = Session;
+        Assert.Equal("deny", JsonNode.Parse(Hook(temp, subAsk).Output)!["decision"]!.GetValue<string>());
+
+        // Spoofed options, multi-select, or multiple questions in ask_question are denied in PreToolUse.
+        Assert.Equal("deny", JsonNode.Parse(Hook(temp, AgyAskPre(Session, "Accept", "Also Accept")).Output)!["decision"]!.GetValue<string>());
+        var multiSelect = AgyAskPre(Session, "Accept", "Decline");
+        multiSelect["toolCall"]!["args"]!["questions"]![0]!["is_multi_select"] = true;
+        Assert.Equal("deny", JsonNode.Parse(Hook(temp, multiSelect).Output)!["decision"]!.GetValue<string>());
+        var twoQuestions = AgyAskPre(Session, "Accept", "Decline");
+        twoQuestions["toolCall"]!["args"]!["questions"]!.AsArray().Add(new JsonObject
+        {
+            ["question"] = "Second?",
+            ["options"] = new JsonArray((JsonNode)"Accept", (JsonNode)"Decline"),
+        });
+        Assert.Equal("deny", JsonNode.Parse(Hook(temp, twoQuestions).Output)!["decision"]!.GetValue<string>());
+
+        // Valid single Accept/Decline question passes and holds SessionActivity in asking state.
+        Assert.Equal("{}", Hook(temp, AgyAskPre(Session, "(Recommended) Decline", "Accept")).Output.Trim());
+        Assert.True(SessionActivity.IsBusy(temp.Home, Session, DateTimeOffset.UtcNow + TimeSpan.FromHours(6)));
+
+        // Errored PostToolUse or multi-answer result leaves gate Pending.
+        Hook(temp, AgyAskPost("Duration: 1s\nA1: Accept", error: "canceled"));
+        Assert.Equal(GateState.Pending, SessionGates.Read(temp.Home, Session)!.State);
+        Hook(temp, AgyAskPost("Duration: 1s\nA1: Accept\nA2: Decline"));
+        Assert.Equal(GateState.Pending, SessionGates.Read(temp.Home, Session)!.State);
+
+        // Verified real ask_question output lifts the gate; outbound MCP tools (both lazy and eager) still force_ask.
+        Assert.Equal("{}", Hook(temp, AgyAskPost("Duration: 4s\nA1: Accept")).Output.Trim());
+        Assert.Equal(GateState.Accepted, SessionGates.Read(temp.Home, Session)!.State);
+
+        var runCmd = AgyEvent("PreToolUse");
+        runCmd["toolCall"] = new JsonObject { ["id"] = "tc", ["name"] = "run_command", ["args"] = new JsonObject() };
+        Assert.Equal("{}", Hook(temp, runCmd).Output.Trim());
+
+        var eagerReply = AgyEvent("PreToolUse");
+        eagerReply["toolCall"] = new JsonObject { ["id"] = "tc", ["name"] = "mcp_rtfc_rtfc_inbox_reply", ["args"] = new JsonObject() };
+        Assert.Equal("force_ask", JsonNode.Parse(Hook(temp, eagerReply).Output)!["decision"]!.GetValue<string>());
+
+        var stop = AgyEvent("Stop");
+        stop["terminationReason"] = "NO_TOOL_CALL";
+        Assert.Equal("{}", Hook(temp, stop).Output.Trim());
+        Assert.Null(SessionGates.Read(temp.Home, Session));
+        Assert.False(SessionActivity.IsBusy(temp.Home, Session, DateTimeOffset.UtcNow));
+    }
+
+    [Fact]
+    public void Antigravity_decline_blocks_further_questions_and_error_stop_preserves_gate()
+    {
+        using var temp = new TempHome();
+        SessionGates.Write(temp.Home, Session, new SessionGate(MessageId, "sasha", GateState.Pending));
+
+        Hook(temp, AgyAskPost("Duration: 2s\nA1: (Recommended) Decline"));
+        Assert.Equal(GateState.Declined, SessionGates.Read(temp.Home, Session)!.State);
+
+        // Once declined, even another ask_question is denied for the rest of the turn.
+        Assert.Equal("deny", JsonNode.Parse(Hook(temp, AgyAskPre(Session, "Accept", "Decline")).Output)!["decision"]!.GetValue<string>());
+
+        // API error Stop marks idle but keeps the gate shut, whereas USER_CANCELED clears it.
+        var errStop = AgyEvent("Stop");
+        errStop["terminationReason"] = "ERROR";
+        Hook(temp, errStop);
+        Assert.NotNull(SessionGates.Read(temp.Home, Session));
+        Assert.False(SessionActivity.IsBusy(temp.Home, Session, DateTimeOffset.UtcNow));
+
+        var cancelStop = AgyEvent("Stop");
+        cancelStop["terminationReason"] = "USER_CANCELED";
+        Hook(temp, cancelStop);
+        Assert.Null(SessionGates.Read(temp.Home, Session));
+    }
+
+    [Fact]
+    public void Antigravity_source_gate_enforces_two_step_action_then_accept_confirmation()
+    {
+        using var temp = new TempHome();
+        SessionGates.Write(temp.Home, Session, new SessionGate(ItemId, "jira", GateState.Pending, "source"));
+
+        // Skipping straight to Accept/Decline before offering actions + Nothing to do is denied.
+        Assert.Equal("deny", JsonNode.Parse(Hook(temp, AgyAskPre(Session, "Accept", "Decline")).Output)!["decision"]!.GetValue<string>());
+
+        // Action picker with Nothing to do passes and marks Asked=true when an action is selected.
+        Assert.Equal("{}", Hook(temp, AgyAskPre(Session, "Comment on PAY-1", "Later", "Nothing to do")).Output.Trim());
+        Hook(temp, AgyAskPost("Duration: 3s\nA1: Comment on PAY-1"));
+        var gate = SessionGates.Read(temp.Home, Session)!;
+        Assert.Equal((GateState.Pending, true), (gate.State, gate.Asked));
+
+        // Now Accept/Decline is required and opens the gate on Accept; Dismiss/Keep works afterwards.
+        Assert.Equal("{}", Hook(temp, AgyAskPre(Session, "Accept", "Decline")).Output.Trim());
+        Hook(temp, AgyAskPost("Duration: 2s\nA1: Accept"));
+        Assert.Equal(GateState.Accepted, SessionGates.Read(temp.Home, Session)!.State);
+        Assert.Equal("{}", Hook(temp, AgyAskPre(Session, "Dismiss", "Keep")).Output.Trim());
+        Hook(temp, AgyAskPost("Duration: 1s\nA1: Dismiss"));
+        Assert.Equal(GateState.Accepted, SessionGates.Read(temp.Home, Session)!.State);
+    }
+
+    [Fact]
+    public void Antigravity_unclaimed_push_gate_survives_prior_turn_stop_and_session_start_then_claims_and_injects_on_next_turn()
+    {
+        using var temp = new TempHome();
+        var formatted = $"<rtfc_push id=\"{ItemId}\" from=\"jira\" kind=\"source\">\nPAY-42 updated\n</rtfc_push>";
+        var queuedFile = AntigravityPushes.Enqueue(temp.Home, Session, ItemId, formatted);
+        Assert.NotNull(queuedFile);
+        Assert.True(File.Exists(queuedFile));
+
+        var now = DateTimeOffset.UtcNow;
+        SessionGates.Write(temp.Home, Session, new SessionGate(ItemId, "jira", GateState.Pending, "source", Claimed: false, WrittenAtTicks: now.UtcTicks));
+
+        // Turn 1's Stop fires after `rtfc listen` queued the push for Turn 2: gate and queued payload must survive untouched.
+        var turn1Stop = AgyEvent("Stop");
+        turn1Stop["terminationReason"] = "NO_TOOL_CALL";
+        Assert.Equal("{}", Hook(temp, turn1Stop).Output.Trim());
+        Assert.Equal(false, SessionGates.Read(temp.Home, Session)?.Claimed);
+        Assert.True(File.Exists(queuedFile));
+
+        // Even if App/IDE runs SessionStart on wake, a fresh unclaimed gate and its queued payload still survive.
+        Assert.Equal("{}", Hook(temp, AgyEvent("SessionStart")).Output.Trim());
+        Assert.Equal(false, SessionGates.Read(temp.Home, Session)?.Claimed);
+        Assert.True(File.Exists(queuedFile));
+
+        // Turn 2's PreInvocation(0) claims the gate for this turn and injects the queued <rtfc_push> payload over stdout.
+        var turn2Pre = AgyEvent("PreInvocation");
+        turn2Pre["invocationNum"] = 0;
+        var preOut = JsonNode.Parse(Hook(temp, turn2Pre).Output)!.AsObject();
+        var injected = preOut["injectSteps"]![0]!["systemMessage"]!["systemMessage"]!.GetValue<string>();
+        Assert.Equal(formatted, injected);
+        Assert.Equal(true, SessionGates.Read(temp.Home, Session)?.Claimed);
+        Assert.False(File.Exists(queuedFile));
+
+        // Tools are hard-blocked during Turn 2 while the claimed gate is Pending.
+        var toolCall = AgyEvent("PreToolUse");
+        toolCall["toolCall"] = new JsonObject { ["id"] = "tc", ["name"] = "run_command", ["args"] = new JsonObject() };
+        Assert.Equal("deny", JsonNode.Parse(Hook(temp, toolCall).Output)!["decision"]!.GetValue<string>());
+
+        // Turn 2's Stop clears the claimed gate.
+        var turn2Stop = AgyEvent("Stop");
+        turn2Stop["terminationReason"] = "NO_TOOL_CALL";
+        Assert.Equal("{}", Hook(temp, turn2Stop).Output.Trim());
+        Assert.Null(SessionGates.Read(temp.Home, Session));
+
+        // An unclaimed gate older than UnclaimedTtl is cleaned up by Stop so abandoned files never linger indefinitely.
+        var staleFile = AntigravityPushes.Enqueue(temp.Home, Session, ItemId, formatted);
+        SessionGates.Write(temp.Home, Session, new SessionGate(ItemId, "jira", GateState.Pending, "source", Claimed: false, WrittenAtTicks: (now - TimeSpan.FromMinutes(15)).UtcTicks));
+        Assert.Equal("{}", Hook(temp, turn2Stop).Output.Trim());
+        Assert.Null(SessionGates.Read(temp.Home, Session));
+        Assert.False(File.Exists(staleFile));
     }
 }

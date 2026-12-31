@@ -20,7 +20,14 @@ below as its notes. GitHub Releases only: rtfc is not on NuGet, by decision.
 
 ## [Unreleased]
 
-Nothing yet. Next is Phase 5, one person on several devices.
+### Added
+
+- Live push into interactive Antigravity (`agy`) conversations (`rtfc listen` and the
+  user-only `/rtfc-listen` skill in `plugin-agy`) behind `rtfc hook`'s accept gate:
+  delivers incoming `auto_session` contact messages and `session`-mode source items to an
+  idle conversation via `agentapi send-message`, blocks every tool and child subagent until
+  the user answers **Accept** in a validated `ask_question`, and lets `rtfc auto <contact>
+  session` auto-target a single listening Antigravity conversation (or take `--session <id>`).
 
 ## [0.19.0] - 2026-12-31
 

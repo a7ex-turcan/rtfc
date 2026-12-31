@@ -85,6 +85,8 @@ public static class EntryPoint
                     return await Commands.DaemonAsync(ctx, rest).ConfigureAwait(false);
                 case "hook":
                     return await Commands.HookAsync(ctx, rest, stdin ?? Console.In).ConfigureAwait(false);
+                case "listen":
+                    return await Commands.ListenAsync(ctx, rest).ConfigureAwait(false);
                 case "statusline" when rest is ["install" or "uninstall", ..]:
                     return Commands.StatuslineSetup(ctx, rest);
                 case "statusline":
@@ -122,9 +124,9 @@ public static class EntryPoint
           init [--handle h] [--device d] [--port p] [--hint-host host]...
           invite                      print a single-use token to send to someone
           accept <token>              accept someone's invite (they must be home)
-          auto <contact>|--all off|headless [--scope <dir>]
-                                      let a read-only headless Claude answer them from one directory
-                                      (default: where Claude runs; --all: every contact you have now)
+          auto <contact>|--all off|headless [--scope <dir>]|session [--session <id>]
+                                      let a read-only headless agent answer them from one directory, or push into an
+                                      open Claude Code or Antigravity session (--all: every contact you have now)
           remove <contact>            stop talking to someone; block <contact> also refuses future invites
           rename <contact> <handle>   what you call them; only you see it
           receipts <contact> on|off   tell them when you read their messages (default on)
@@ -158,6 +160,7 @@ public static class EntryPoint
           statusline install [--agy] [--replace] | uninstall [--agy]
                                       add it to Claude Code (~/.claude/settings.json) or Antigravity CLI (--agy, ~/.gemini/antigravity-cli/settings.json); --settings <file> overrides
           hook                        the plugin's hook, fed Claude Code or Antigravity event JSON
+          listen                      hold a push lease for an Antigravity conversation and deliver via agentapi
           --version
         """;
 

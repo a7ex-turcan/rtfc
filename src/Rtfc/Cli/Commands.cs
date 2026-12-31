@@ -126,11 +126,18 @@ public static class Commands
         };
         if (target.mode.Length == 0)
         {
-            ctx.Error.WriteLine("usage: rtfc auto <contact>|--all off|headless|session [--scope <dir>]");
+            ctx.Error.WriteLine("usage: rtfc auto <contact>|--all off|headless|session [--scope <dir>] [--session <id>]");
             return 2;
         }
 
         var scope = line.Value("scope") is { } given ? ProjectPaths.Full(given) : null;
+        var explicitSession = line.Value("session")?.Trim();
+        if (explicitSession is not null && target.mode != "session")
+        {
+            ctx.Error.WriteLine("rtfc auto: --session applies only to session mode.");
+            return 2;
+        }
+
         var defaulted = false;
         if (target.mode == "headless" && scope is null)
         {
@@ -146,22 +153,66 @@ public static class Commands
             defaulted = true;
         }
 
-        // Session mode answers in the Claude Code session this runs in (spec §7.3): /rtfc:auto's shell command sees its id.
-        string? session = null;
-        if (target.mode == "session")
-        {
-            session = Environment.GetEnvironmentVariable("CLAUDE_CODE_SESSION_ID");
-            if (string.IsNullOrEmpty(session))
-            {
-                ctx.Error.WriteLine("rtfc auto: session mode answers in the Claude Code session you set it from. Run /rtfc:auto <contact> session inside that session.");
-                return 1;
-            }
-        }
-
         using var client = await ConnectAsync(ctx).ConfigureAwait(false);
         if (client is null)
         {
             return 1;
+        }
+
+        // Session mode answers in the interactive Claude Code or Antigravity session designated here (spec §7.3, §9.5).
+        string? session = null;
+        var antigravitySession = false;
+        var unverifiedExplicitSession = false;
+        string? antigravityProject = null;
+        if (target.mode == "session")
+        {
+            if (!string.IsNullOrEmpty(explicitSession))
+            {
+                if (!SessionGates.IsValidId(explicitSession))
+                {
+                    ctx.Error.WriteLine($"rtfc auto: '{explicitSession}' is not a valid session id.");
+                    return 1;
+                }
+
+                session = explicitSession;
+                var openMatch = (await client.OpenSessionsAsync(ctx.CancellationToken).ConfigureAwait(false))
+                    .FirstOrDefault(s => s.Session == explicitSession);
+                if (openMatch is not null)
+                {
+                    antigravitySession = openMatch.Client == SessionClient.Antigravity;
+                    antigravityProject = antigravitySession ? openMatch.Project : null;
+                }
+                else
+                {
+                    unverifiedExplicitSession = true;
+                }
+            }
+            else if (Environment.GetEnvironmentVariable("CLAUDE_CODE_SESSION_ID") is { Length: > 0 } claudeSession)
+            {
+                session = claudeSession;
+            }
+            else
+            {
+                var agySessions = (await client.OpenSessionsAsync(ctx.CancellationToken).ConfigureAwait(false))
+                    .Where(s => s.Client == SessionClient.Antigravity)
+                    .ToArray();
+                if (agySessions.Length == 1)
+                {
+                    session = agySessions[0].Session;
+                    antigravityProject = agySessions[0].Project;
+                    antigravitySession = true;
+                }
+                else if (agySessions.Length == 0)
+                {
+                    ctx.Error.WriteLine("rtfc auto: no session id found. Inside Claude Code, run /rtfc:auto <contact> session; for Antigravity, start /rtfc-listen in the conversation first (or pass --session <conversation-id>).");
+                    return 1;
+                }
+                else
+                {
+                    ctx.Error.WriteLine($"rtfc auto: {agySessions.Length} Antigravity sessions are listening ({string.Join(", ", agySessions.Select(s => $"{s.Session} in {s.Project}"))}). Pass --session <conversation-id> to choose one.");
+                    return 1;
+                }
+            }
         }
 
         string[] handles = target.handle is { } one
@@ -196,6 +247,11 @@ public static class Commands
         ctx.Out.WriteLine(target.mode switch
         {
             "off" => $"Messages from {who} park until you look at them.",
+            "session" when unverifiedExplicitSession => $"Messages from {who} will come into session {session} once it is listening: the agent gives you the gist and "
+                + $"asks Accept or Decline, and nothing runs until you accept. Note: no session with id {session} is currently listening, so messages wait in your inbox until it opens. Turn it off with: {undo}",
+            "session" when antigravitySession => $"Messages from {who} now come into Antigravity session {session}{(antigravityProject is null ? "" : $" ({antigravityProject})")} as they arrive: "
+                + "Antigravity gives you the gist and asks Accept or Decline, and nothing runs until you accept. The session receives them while `rtfc listen` "
+                + $"(/rtfc-listen) is running there; otherwise they wait in your inbox. Turn it off with: {undo}",
             "session" => $"Messages from {who} now come into this Claude Code session as they arrive: Claude gives you the gist and asks Accept or "
                 + "Decline, and nothing runs until you accept. The session receives them only while it is open and was started with "
                 + "--dangerously-load-development-channels plugin:rtfc@rtfc (rtfc is the archive's marketplace; another name changes the part after @); "
@@ -853,26 +909,47 @@ public static class Commands
                 && StringProperty(root, "hookEventName") is { } agyEvent
                 && SessionGates.PathFor(ctx.Home, conversationId) is not null)
             {
-                HandleAntigravityHook(ctx, root, conversationId, agyEvent);
+                await HandleAntigravityHookAsync(ctx, root, conversationId, agyEvent).ConfigureAwait(false);
             }
         }
 
         return 0;
     }
 
-    /// <summary>
-    /// Antigravity lifecycle hooks (spec §9.5): camelCase protojson payloads (<c>conversationId</c>, <c>hookEventName</c>).
-    /// <c>PreInvocation</c> marks the conversation busy on turn start (<c>invocationNum == 0</c>) and injects a
-    /// token-debounced inbox notice whenever <c>status.json</c> carries unseen waiting items or warnings; <c>PreToolUse</c>
-    /// forces approval (<c>force_ask</c>) on rtfc's outbound <c>send</c> and <c>inbox_reply</c> MCP calls; <c>SessionStart</c>
-    /// and <c>Stop</c> clear transient state. Always emits valid strict protojson.
-    /// </summary>
-    private static void HandleAntigravityHook(CommandContext ctx, JsonElement root, string conversationId, string eventName)
+    public static async Task<int> ListenAsync(CommandContext ctx, IReadOnlyList<string> args)
     {
+        if (args.Count > 0)
+        {
+            ctx.Error.WriteLine("usage: rtfc listen   (run in the background inside an Antigravity conversation)");
+            return 2;
+        }
+
+        return await new AntigravityListener(ctx.Home, ctx.Out, ctx.Error).RunAsync(ctx.CancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Antigravity lifecycle hooks (spec §7.3, §9.5, §10.4): camelCase protojson payloads (<c>conversationId</c>, <c>hookEventName</c>).
+    /// Enforces the accept gate across all tools (<c>PreToolUse</c> / <c>PostToolUse</c> on <c>ask_question</c>, including child
+    /// subagents sharing <c>rootConversationId</c>), marks conversations busy/idle for <see cref="SessionActivity"/>, injects
+    /// token-debounced <c>PreInvocation</c> inbox nudges when no gate is active, and forces approval (<c>force_ask</c>) on outbound
+    /// <c>send</c> and <c>inbox_reply</c> MCP calls. Always emits valid strict protojson.
+    /// </summary>
+    private static async Task HandleAntigravityHookAsync(CommandContext ctx, JsonElement root, string conversationId, string eventName)
+    {
+        var rootId = StringProperty(root, "rootConversationId") is { } r && SessionGates.PathFor(ctx.Home, r) is not null ? r : null;
+        var parentId = rootId is not null && rootId != conversationId ? rootId : null;
 
         switch (eventName)
         {
             case "SessionStart":
+                // Preserve a fresh unclaimed gate written by `rtfc listen` just before wakeup in case App/IDE runs SessionStart on wake.
+                if (SessionGates.Read(ctx.Home, conversationId) is not { } startGate
+                    || !SessionGates.IsFreshUnclaimed(startGate, DateTimeOffset.UtcNow))
+                {
+                    SessionGates.Clear(ctx.Home, conversationId);
+                    AntigravityPushes.Clear(ctx.Home, conversationId);
+                }
+
                 SessionActivity.MarkIdle(ctx.Home, conversationId);
                 SessionNudges.Clear(ctx.Home, conversationId);
                 ctx.Out.WriteLine("{}");
@@ -886,6 +963,51 @@ public static class Commands
                 }
 
                 SessionActivity.MarkBusy(ctx.Home, conversationId);
+
+                // Claim any gate queued by `rtfc listen` for this wakeup turn and inject off-argv <rtfc_push> payloads over stdout.
+                var currentGate = SessionGates.Read(ctx.Home, conversationId);
+                var wasUnclaimed = currentGate is { Claimed: false };
+                if (wasUnclaimed)
+                {
+                    currentGate = currentGate! with { Claimed = true };
+                    SessionGates.Write(ctx.Home, conversationId, currentGate);
+                }
+
+                var pushedPayloads = AntigravityPushes.DequeueAll(ctx.Home, conversationId);
+                if (pushedPayloads.Count > 0)
+                {
+                    var shownIds = new HashSet<string>(StringComparer.Ordinal);
+                    var steps = new JsonArray();
+                    foreach (var queued in pushedPayloads)
+                    {
+                        if (queued.Id.Length > 0 && shownIds.Add(queued.Id))
+                        {
+                            await NoteShownAsync(ctx, conversationId, queued.Id).ConfigureAwait(false);
+                        }
+
+                        steps.Add((JsonNode)new JsonObject
+                        {
+                            ["systemMessage"] = new JsonObject { ["systemMessage"] = queued.Content },
+                        });
+                    }
+
+                    ctx.Out.WriteLine(new JsonObject { ["injectSteps"] = steps }.ToJsonString());
+                    return;
+                }
+
+                if (wasUnclaimed && !currentGate!.Mixed && currentGate.Id.Length > 0)
+                {
+                    await NoteShownAsync(ctx, conversationId, currentGate.Id).ConfigureAwait(false);
+                }
+
+                // While a pushed item's gate is active on this conversation (or its parent), skip the status-line nudge.
+                if (currentGate is not null
+                    || (parentId is not null && SessionGates.Read(ctx.Home, parentId) is not null))
+                {
+                    ctx.Out.WriteLine("{}");
+                    return;
+                }
+
                 var status = StatusFile.Read(ctx.Home.StatusPath);
                 var directory = AntigravityDirectory(root);
                 var summary = status is null ? "" : string.Join("  ", StatusSegments(status, directory, includeGlobalState: false));
@@ -931,25 +1053,130 @@ public static class Commands
                 return;
 
             case "PreToolUse":
-                if (IsOutboundRtfcMcpCall(root, AntigravityToolName(root)))
                 {
-                    ctx.Out.WriteLine(new JsonObject
+                    var toolName = AntigravityToolName(root);
+
+                    // A subagent running under a gated root conversation cannot run any tool (nor prompt on the root's behalf).
+                    if (parentId is not null && SessionGates.Read(ctx.Home, parentId) is { State: not GateState.Accepted } parentGate)
                     {
-                        ["decision"] = "force_ask",
-                        ["reason"] = "Review the exact message text before rtfc sends it.",
-                    }.ToJsonString());
-                }
-                else
-                {
-                    ctx.Out.WriteLine("{}");
+                        ctx.Out.WriteLine(AntigravityDeny(GateDenyReason(parentGate, "ask_question")));
+                        return;
+                    }
+
+                    if (SessionGates.Read(ctx.Home, conversationId) is { State: not GateState.Accepted } gate)
+                    {
+                        if (toolName != "ask_question" || gate.State == GateState.Declined)
+                        {
+                            ctx.Out.WriteLine(AntigravityDeny(GateDenyReason(gate, "ask_question")));
+                            return;
+                        }
+
+                        if (!ValidateAntigravityGateQuestion(root, gate, out var badQuestion))
+                        {
+                            ctx.Out.WriteLine(AntigravityDeny(badQuestion!));
+                            return;
+                        }
+
+                        SessionActivity.MarkAsking(ctx.Home, conversationId);
+                        ctx.Out.WriteLine("{}");
+                        return;
+                    }
+
+                    if (toolName == "ask_question")
+                    {
+                        SessionActivity.MarkAsking(ctx.Home, conversationId);
+                    }
+
+                    if (IsOutboundRtfcMcpCall(root, toolName))
+                    {
+                        ctx.Out.WriteLine(new JsonObject
+                        {
+                            ["decision"] = "force_ask",
+                            ["reason"] = "Review the exact message text before rtfc sends it.",
+                        }.ToJsonString());
+                    }
+                    else
+                    {
+                        ctx.Out.WriteLine("{}");
+                    }
+
+                    return;
                 }
 
+            case "PostToolUse":
+                if (AntigravityToolName(root) == "ask_question")
+                {
+                    SessionActivity.MarkBusy(ctx.Home, conversationId);
+                    if (SessionGates.Read(ctx.Home, conversationId) is { } asked)
+                    {
+                        var answer = AntigravityDecision(root, asked.Kind);
+                        if (asked.State == GateState.Pending)
+                        {
+                            switch (answer)
+                            {
+                                case Answer.Accept:
+                                    SessionGates.Write(ctx.Home, conversationId, asked with { State = GateState.Accepted, Asked = true, Claimed = true });
+                                    await NoteDecisionAsync(ctx, asked, GateOutcome.Accepted).ConfigureAwait(false);
+                                    break;
+                                case Answer.Decline:
+                                    SessionGates.Write(ctx.Home, conversationId, asked with { State = GateState.Declined, Asked = true, Claimed = true });
+                                    await NoteDecisionAsync(ctx, asked, GateOutcome.Declined).ConfigureAwait(false);
+                                    break;
+                                case Answer.NothingToDo:
+                                    SessionGates.Write(ctx.Home, conversationId, asked with { State = GateState.Declined, Asked = true, Claimed = true });
+                                    await NoteDecisionAsync(ctx, asked, GateOutcome.NoAction).ConfigureAwait(false);
+                                    break;
+                                case Answer.Later:
+                                    SessionGates.Write(ctx.Home, conversationId, asked with { State = GateState.Declined, Asked = true, Claimed = true });
+                                    await NoteDecisionAsync(ctx, asked, GateOutcome.Later).ConfigureAwait(false);
+                                    break;
+                                case Answer.Other when asked.Kind == InboxKind.Source && !asked.Asked:
+                                    SessionGates.Write(ctx.Home, conversationId, asked with { Asked = true, Claimed = true });
+                                    break;
+                            }
+                        }
+                        else if (asked is { State: GateState.Accepted, Kind: InboxKind.Source } && answer is Answer.Dismiss or Answer.Keep)
+                        {
+                            await NoteDecisionAsync(ctx, asked, answer == Answer.Dismiss ? GateOutcome.Dismissed : GateOutcome.Kept).ConfigureAwait(false);
+                        }
+                    }
+                }
+
+                ctx.Out.WriteLine("{}");
                 return;
 
             case "Stop":
-                SessionActivity.MarkIdle(ctx.Home, conversationId);
-                ctx.Out.WriteLine("{}");
-                return;
+                {
+                    var termination = StringProperty(root, "terminationReason");
+                    if (termination == "ERROR")
+                    {
+                        // API error mid-turn (equivalent to Claude Code's StopFailure): keep the gate shut and mark idle.
+                        SessionActivity.MarkIdle(ctx.Home, conversationId);
+                        ctx.Out.WriteLine("{}");
+                        return;
+                    }
+
+                    var stopGate = SessionGates.Read(ctx.Home, conversationId);
+                    if (stopGate is not null && SessionGates.IsFreshUnclaimed(stopGate, DateTimeOffset.UtcNow))
+                    {
+                        // Queued mid-turn after this turn's PreInvocation(0) already ran: keep the gate and queued payload for the next turn.
+                        SessionActivity.MarkIdle(ctx.Home, conversationId);
+                        ctx.Out.WriteLine("{}");
+                        return;
+                    }
+
+                    if (termination is null or "" or "NO_TOOL_CALL"
+                        && stopGate is { Claimed: true, Kind: InboxKind.Source, State: GateState.Pending, Asked: false, Id.Length: > 0 } quiet)
+                    {
+                        await NoteDecisionAsync(ctx, quiet, GateOutcome.NothingToDo).ConfigureAwait(false);
+                    }
+
+                    SessionGates.Clear(ctx.Home, conversationId);
+                    AntigravityPushes.Clear(ctx.Home, conversationId);
+                    SessionActivity.MarkIdle(ctx.Home, conversationId);
+                    ctx.Out.WriteLine("{}");
+                    return;
+                }
 
             default:
                 ctx.Out.WriteLine("{}");
@@ -1112,11 +1339,32 @@ public static class Commands
             : null;
 
     /// <summary>
-    /// True when Antigravity is about to invoke rtfc's outbound MCP tools (<c>send</c> or <c>inbox_reply</c>), which must
-    /// always prompt the user with the exact text leaving the machine (spec §9.2, §9.5).
+    /// True when Antigravity is about to invoke rtfc's outbound MCP tools (<c>send</c> or <c>inbox_reply</c>), either lazily via
+    /// <c>call_mcp_tool</c> or eagerly via <c>mcp_&lt;server&gt;_&lt;tool&gt;</c>, which must always prompt the user (spec §9.2, §9.5).
     /// </summary>
     private static bool IsOutboundRtfcMcpCall(JsonElement root, string? toolName)
     {
+        if (string.IsNullOrEmpty(toolName))
+        {
+            return false;
+        }
+
+        if (toolName.StartsWith("mcp_", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var outbound in new[] { "_send", "_inbox_reply" })
+            {
+                if (toolName.Length > 4 + outbound.Length
+                    && toolName.EndsWith(outbound, StringComparison.OrdinalIgnoreCase))
+                {
+                    var serverPart = toolName[4..^outbound.Length];
+                    return string.Equals(serverPart, "rtfc", StringComparison.OrdinalIgnoreCase)
+                        || serverPart.EndsWith("_rtfc", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+
+            return false;
+        }
+
         if (toolName != "call_mcp_tool"
             || !root.TryGetProperty("toolCall", out var call) || call.ValueKind != JsonValueKind.Object
             || !call.TryGetProperty("args", out var args) || args.ValueKind != JsonValueKind.Object)
@@ -1133,6 +1381,149 @@ public static class Commands
 
         return string.Equals(server, "rtfc", StringComparison.OrdinalIgnoreCase)
             || server.EndsWith("_rtfc", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string AntigravityDeny(string reason) =>
+        new JsonObject { ["decision"] = "deny", ["reason"] = reason }.ToJsonString();
+
+    /// <summary>
+    /// Validates an Antigravity <c>ask_question</c> call while a gate is <c>Pending</c>: requires a single non-multi-select
+    /// question, with exact <c>Accept</c>/<c>Decline</c> options for confirmation questions (or <c>Nothing to do</c> and no
+    /// premature <c>Accept</c> for a source item's initial action picker), preventing option spoofing or multi-question smuggling.
+    /// </summary>
+    private static bool ValidateAntigravityGateQuestion(JsonElement root, SessionGate gate, out string? denialReason)
+    {
+        if (!root.TryGetProperty("toolCall", out var call) || call.ValueKind != JsonValueKind.Object
+            || !call.TryGetProperty("args", out var args) || args.ValueKind != JsonValueKind.Object
+            || !args.TryGetProperty("questions", out var questions) || questions.ValueKind != JsonValueKind.Array
+            || questions.GetArrayLength() != 1)
+        {
+            denialReason = "rtfc: while an incoming item awaits approval, ask_question must ask exactly one question.";
+            return false;
+        }
+
+        var question = questions[0];
+        if (question.ValueKind != JsonValueKind.Object)
+        {
+            denialReason = "rtfc: invalid ask_question payload.";
+            return false;
+        }
+
+        if (question.TryGetProperty("is_multi_select", out var multi) && multi.ValueKind == JsonValueKind.True)
+        {
+            denialReason = "rtfc: gate confirmation questions cannot use multi-select.";
+            return false;
+        }
+
+        if (!question.TryGetProperty("options", out var optionsElem) || optionsElem.ValueKind != JsonValueKind.Array)
+        {
+            denialReason = "rtfc: ask_question must specify options.";
+            return false;
+        }
+
+        var options = new List<string>();
+        foreach (var opt in optionsElem.EnumerateArray())
+        {
+            if (opt.ValueKind != JsonValueKind.String)
+            {
+                denialReason = "rtfc: ask_question options must be strings.";
+                return false;
+            }
+
+            options.Add(StripRecommendedPrefix(opt.GetString() ?? ""));
+        }
+
+        var needsAcceptDecline = gate.Kind == InboxKind.Person || gate.Asked || gate.Mixed;
+        if (needsAcceptDecline)
+        {
+            var validPair = options.Count == 2
+                && options.Any(o => string.Equals(o, "Accept", StringComparison.OrdinalIgnoreCase))
+                && options.Any(o => string.Equals(o, "Decline", StringComparison.OrdinalIgnoreCase));
+            if (!validPair)
+            {
+                denialReason = "rtfc: ask_question must present exactly two options: \"Accept\" and \"Decline\".";
+                return false;
+            }
+
+            denialReason = null;
+            return true;
+        }
+
+        // Source item initial action question: 2..4 options, includes "Nothing to do", and does not skip straight to "Accept".
+        if (options.Count is < 2 or > 4
+            || !options.Any(o => string.Equals(o, "Nothing to do", StringComparison.OrdinalIgnoreCase))
+            || options.Any(o => string.Equals(o, "Accept", StringComparison.OrdinalIgnoreCase)))
+        {
+            denialReason = "rtfc: ask_question for a source item must offer up to two actions plus \"Later\" and \"Nothing to do\" before asking \"Accept\" or \"Decline\".";
+            return false;
+        }
+
+        denialReason = null;
+        return true;
+    }
+
+    /// <summary>
+    /// Reads the user's answer from Antigravity's <c>PostToolUse</c> <c>result</c> field alone (verified format:
+    /// <c>Duration: ...\nA1: &lt;choice&gt;</c>), ignoring <c>toolCall.args</c> and failing closed on tool errors or multiple
+    /// answer lines.
+    /// </summary>
+    private static Answer AntigravityDecision(JsonElement root, string kind)
+    {
+        if (!string.IsNullOrEmpty(StringProperty(root, "error")))
+        {
+            return Answer.None;
+        }
+
+        var result = StringProperty(root, "result");
+        if (string.IsNullOrEmpty(result))
+        {
+            return Answer.None;
+        }
+
+        string? chosen = null;
+        foreach (var rawLine in result.Split('\n'))
+        {
+            var line = rawLine.TrimEnd('\r');
+            if (line.StartsWith("A2:", StringComparison.Ordinal))
+            {
+                return Answer.None;
+            }
+
+            if (line.StartsWith("A1:", StringComparison.Ordinal))
+            {
+                if (chosen is not null)
+                {
+                    return Answer.None;
+                }
+
+                chosen = StripRecommendedPrefix(line[3..].Trim());
+            }
+        }
+
+        if (string.IsNullOrEmpty(chosen))
+        {
+            return Answer.None;
+        }
+
+        return chosen.ToLowerInvariant() switch
+        {
+            "accept" => Answer.Accept,
+            "decline" => Answer.Decline,
+            "nothing to do" when kind == InboxKind.Source => Answer.NothingToDo,
+            "later" when kind == InboxKind.Source => Answer.Later,
+            "dismiss" when kind == InboxKind.Source => Answer.Dismiss,
+            "keep" when kind == InboxKind.Source => Answer.Keep,
+            _ => Answer.Other,
+        };
+    }
+
+    private static string StripRecommendedPrefix(string text)
+    {
+        var trimmed = text.Trim();
+        const string prefix = "(Recommended)";
+        return trimmed.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            ? trimmed[prefix.Length..].Trim()
+            : trimmed;
     }
 
     /// <summary>
@@ -1334,21 +1725,26 @@ public static class Commands
         return other ? Answer.Other : Answer.None;
     }
 
+    private static string GateDenyReason(SessionGate gate, string questionTool)
+    {
+        var what = gate.Mixed ? "what rtfc pushed into this turn" : gate.Kind == InboxKind.Source ? $"the {gate.From} item" : $"{gate.From}'s message";
+        return gate switch
+        {
+            { State: GateState.Declined } => $"rtfc: the user declined {what}, so tools stay blocked until this turn ends. Tell the user and stop.",
+            { Mixed: true } => $"rtfc: another rtfc item arrived while this turn was still going, so every tool but {questionTool} is blocked again. Give the user "
+                + $"the gist of what arrived and ask them with {questionTool}, options \"Accept\" and \"Decline\". rtfc records no answer from this turn for either "
+                + "item; both stay in the inbox, and inbox_dismiss dismisses one by its id once the user says so.",
+            { Kind: InboxKind.Source } => $"rtfc: {what} has not been accepted by the user, so every tool but {questionTool} is blocked. Give the user the gist and ask "
+                + $"them with {questionTool} which action to take, with \"Later\" and \"Nothing to do\" as options; when they pick an action, ask \"Accept\" or \"Decline\" for it.",
+            _ => $"rtfc: {what} has not been accepted by the user, so every tool but {questionTool} is blocked. "
+                + $"Give the user the gist and ask them with {questionTool}, options \"Accept\" and \"Decline\".",
+        };
+    }
+
     /// <summary>The PreToolUse denial: the documented form, and the older decision/reason pair that some builds still read.</summary>
     private static string Deny(SessionGate gate)
     {
-        var what = gate.Mixed ? "what rtfc pushed into this turn" : gate.Kind == InboxKind.Source ? $"the {gate.From} item" : $"{gate.From}'s message";
-        var reason = gate switch
-        {
-            { State: GateState.Declined } => $"rtfc: the user declined {what}, so tools stay blocked until this turn ends. Tell the user and stop.",
-            { Mixed: true } => "rtfc: another rtfc item arrived while this turn was still going, so every tool but AskUserQuestion is blocked again. Give the user "
-                + "the gist of what arrived and ask them with AskUserQuestion, options \"Accept\" and \"Decline\". rtfc records no answer from this turn for either "
-                + "item; both stay in the inbox, and inbox_dismiss dismisses one by its id once the user says so.",
-            { Kind: InboxKind.Source } => $"rtfc: {what} has not been accepted by the user, so every tool but AskUserQuestion is blocked. Give the user the gist and ask "
-                + "them with AskUserQuestion which action to take, with \"Later\" and \"Nothing to do\" as options; when they pick an action, ask \"Accept\" or \"Decline\" for it.",
-            _ => $"rtfc: {what} has not been accepted by the user, so every tool but AskUserQuestion is blocked. "
-                + "Give the user the gist and ask them with AskUserQuestion, options \"Accept\" and \"Decline\".",
-        };
+        var reason = GateDenyReason(gate, "AskUserQuestion");
         return new JsonObject
         {
             ["decision"] = "block",

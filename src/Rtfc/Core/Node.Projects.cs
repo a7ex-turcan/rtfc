@@ -30,18 +30,33 @@ public sealed partial class Node
     /// The same, for a session that names itself (spec §10.4): the daemon remembers which project the session is open in, so a
     /// source item in <c>session</c> mode knows where to go. Forgotten when the lease ends.
     /// </summary>
-    public ProjectRow RegisterProject(string directory, string? session)
+    public ProjectRow RegisterProject(string directory, string? session, string? client = null)
     {
         var project = RegisterProject(directory);
         if (!string.IsNullOrEmpty(session))
         {
-            _openSessions[session] = (project.Id, _clock.GetUtcNow());
+            var host = string.Equals(client, SessionClient.Antigravity, StringComparison.OrdinalIgnoreCase)
+                ? SessionClient.Antigravity
+                : SessionClient.Claude;
+            _openSessions[session] = (project.Id, _clock.GetUtcNow(), host);
             SessionRestarted(session);
             OfferWaiting(session, project);
         }
 
         return project;
     }
+
+    /// <summary>Lists every currently open push-capable session registered with this daemon, newest first.</summary>
+    public OpenSessionView[] OpenSessions() =>
+        [.. _openSessions
+            .OrderByDescending(s => s.Value.Since)
+            .Select(s => new OpenSessionView(s.Key, _db.GetProject(s.Value.ProjectId)?.Name ?? s.Value.ProjectId, s.Value.Client))];
+
+    internal bool IsAntigravitySession(string? session) =>
+        session is not null && _openSessions.TryGetValue(session, out var open) && open.Client == SessionClient.Antigravity;
+
+    internal string SessionHostName(string? session) =>
+        IsAntigravitySession(session) ? "Antigravity" : "Claude Code";
 
     /// <summary>The session's lease ended: it is no longer somewhere a source item can go, and what waited for it stays in the inbox.</summary>
     public void SessionClosed(string session)
