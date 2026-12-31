@@ -608,11 +608,12 @@ in `config.json` (and optionally `"agyPath"` if `agy` isn't on the daemon's `PAT
 ```
 
 The bundled `rtfc-headless` custom agent omits default tools and exposes only `read_file`;
-`--settings` denies writes, shell commands, MCP tools, web/browser access, and secret files;
-the agent's `PreToolUse` hook enforces strict scope containment (including symlink checks)
-and secret-file denial; and `rtfc` provides a safe non-secret file listing on stdin alongside
-the untrusted message. All §7.4 guards (origin, hop limit, hourly caps, size cap, timeout)
-apply unchanged.
+`--settings` denies writes, shell commands, MCP tools, web/browser access, and secret
+files/folders; before launching `agy`, `rtfc` canonicalizes the scope (`realpath` /
+`GetFinalPathNameByHandleW`), builds a capped, non-secret allowlist of canonical file paths
+(passed on stdin inside a data fence and enforced by `rtfc hook`); and the fail-closed
+`PreToolUse` hook permits only exact canonical matches from that allowlist. All §7.4 guards
+(origin, hop limit, hourly caps, size cap, timeout) apply unchanged.
 
 #### Messaging between Claude Code and Antigravity on the same machine
 

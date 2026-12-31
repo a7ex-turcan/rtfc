@@ -681,50 +681,128 @@ public class HookTests
     }
 
     [Fact]
-    public void Antigravity_headless_hook_allows_only_non_secret_read_file_inside_scope_and_suppresses_nudges()
+    public void Antigravity_headless_hook_fails_closed_through_hook_command_and_enforces_schema_and_allowlist()
     {
         using var temp = new TempHome();
         var scope = Path.Combine(temp.Home.Root, "scope");
-        Directory.CreateDirectory(scope);
-        File.WriteAllText(Path.Combine(scope, "retry.txt"), "five attempts");
+        Directory.CreateDirectory(Path.Combine(scope, "secrets"));
+        var retryPath = Path.Combine(scope, "retry.txt");
+        var unindexedPath = Path.Combine(scope, "extra.txt");
+        File.WriteAllText(retryPath, "five attempts");
+        File.WriteAllText(unindexedPath, "not in allowlist");
         File.WriteAllText(Path.Combine(scope, ".env"), "SECRET=1");
+        File.WriteAllText(Path.Combine(scope, "secrets", "prod.yaml"), "SECRET=2");
         File.WriteAllText(Path.Combine(temp.Home.Root, "outside.txt"), "OUTSIDE=1");
         StatusFile.Write(temp.Home.StatusPath, new StatusSnapshot(new StatusGlobal(1, ["alice"], Attention: ["m:01A"]), [], Away: false));
 
-        string RunHeadless(string eventName, JsonObject payload)
+        Assert.True(CanonicalPath.TryResolve(retryPath, out var canonicalRetry));
+        var allowlistPath = Path.Combine(temp.Home.Root, "allowlist.txt");
+        File.WriteAllLines(allowlistPath, [ProjectPaths.Key(canonicalRetry)]);
+
+        var prevScope = Environment.GetEnvironmentVariable(AgyProcessRunner.ScopeEnvironmentVariable);
+        var prevAllow = Environment.GetEnvironmentVariable(AgyProcessRunner.AllowlistEnvironmentVariable);
+        Environment.SetEnvironmentVariable(AgyProcessRunner.ScopeEnvironmentVariable, scope);
+        Environment.SetEnvironmentVariable(AgyProcessRunner.AllowlistEnvironmentVariable, allowlistPath);
+        try
         {
-            using var doc = System.Text.Json.JsonDocument.Parse(payload.ToJsonString());
-            var stdout = new StringWriter();
-            Commands.HandleAntigravityHeadlessHook(new CommandContext(temp.Home, stdout, new StringWriter(), Ct), doc.RootElement, eventName, scope);
-            return stdout.ToString().Trim();
+            string RunRaw(string stdin)
+            {
+                var (code, output) = Hook(temp, stdin);
+                Assert.Equal(0, code);
+                return output.Trim();
+            }
+
+            string RunPayload(JsonObject payload) => RunRaw(payload.ToJsonString());
+
+            // Fail closed on unparseable JSON, non-object JSON, missing hookEventName, or unexpected event name.
+            foreach (var badPayload in new[] { "", "not json", "[]", "{}", """{"conversationId":"c.1:2"}""", """{"hookEventName":"UnknownFuturePreTool"}""" })
+            {
+                var res = JsonNode.Parse(RunRaw(badPayload))!.AsObject();
+                Assert.Equal("deny", res["decision"]!.GetValue<string>());
+            }
+
+            // PreInvocation never leaks inbox nudges into a headless run, even with non-standard conversationId.
+            var pre = new JsonObject { ["conversationId"] = "conv.with:dots", ["hookEventName"] = "PreInvocation", ["invocationNum"] = 0 };
+            Assert.Equal("{}", RunPayload(pre));
+
+            // Any tool other than read_file is denied, even when conversationId contains characters rejected by SessionGates.
+            foreach (var tool in new[] { "run_command", "write_file", "edit_file", "call_mcp_tool", "invoke_subagent", "search_web" })
+            {
+                var ev = new JsonObject
+                {
+                    ["conversationId"] = "conv.with:dots",
+                    ["hookEventName"] = "PreToolUse",
+                    ["toolCall"] = new JsonObject { ["id"] = "tc", ["name"] = tool, ["args"] = new JsonObject() },
+                };
+                var res = JsonNode.Parse(RunPayload(ev))!.AsObject();
+                Assert.Equal("deny", res["decision"]!.GetValue<string>());
+            }
+
+            // read_file with allowlisted path and known optional args passes.
+            var okRead = new JsonObject
+            {
+                ["conversationId"] = "conv.with:dots",
+                ["hookEventName"] = "PreToolUse",
+                ["toolCall"] = new JsonObject
+                {
+                    ["id"] = "tc",
+                    ["name"] = "read_file",
+                    ["args"] = new JsonObject { ["Path"] = retryPath, ["StartLine"] = 1, ["EndLine"] = 50 },
+                },
+            };
+            Assert.Equal("{}", RunPayload(okRead));
+
+            // Duplicate Path/path keys or unknown argument keys are denied.
+            var dupKeys = new JsonObject
+            {
+                ["hookEventName"] = "PreToolUse",
+                ["toolCall"] = new JsonObject
+                {
+                    ["id"] = "tc",
+                    ["name"] = "read_file",
+                    ["args"] = new JsonObject { ["Path"] = retryPath, ["path"] = Path.Combine(temp.Home.Root, "outside.txt") },
+                },
+            };
+            Assert.Equal("deny", JsonNode.Parse(RunPayload(dupKeys))!["decision"]!.GetValue<string>());
+
+            var extraKey = new JsonObject
+            {
+                ["hookEventName"] = "PreToolUse",
+                ["toolCall"] = new JsonObject
+                {
+                    ["id"] = "tc",
+                    ["name"] = "read_file",
+                    ["args"] = new JsonObject { ["Path"] = retryPath, ["filePath"] = Path.Combine(temp.Home.Root, "outside.txt") },
+                },
+            };
+            Assert.Equal("deny", JsonNode.Parse(RunPayload(extraKey))!["decision"]!.GetValue<string>());
+
+            // Outside scope, relative, expandable, secret, secret-folder, and unindexed files are all denied.
+            foreach (var badPath in new[]
+            {
+                Path.Combine(temp.Home.Root, "outside.txt"),
+                "retry.txt",
+                "../outside.txt",
+                "~/.ssh/config",
+                Path.Combine(scope, ".env"),
+                Path.Combine(scope, "secrets", "prod.yaml"),
+                unindexedPath,
+                "",
+            })
+            {
+                var ev = new JsonObject
+                {
+                    ["hookEventName"] = "PreToolUse",
+                    ["toolCall"] = new JsonObject { ["id"] = "tc", ["name"] = "read_file", ["args"] = new JsonObject { ["Path"] = badPath } },
+                };
+                var res = JsonNode.Parse(RunPayload(ev))!.AsObject();
+                Assert.Equal("deny", res["decision"]!.GetValue<string>());
+            }
         }
-
-        // PreInvocation never leaks inbox nudges into a headless run.
-        var pre = AgyEvent("PreInvocation");
-        pre["invocationNum"] = 0;
-        Assert.Equal("{}", RunHeadless("PreInvocation", pre));
-
-        // Any tool other than read_file is denied.
-        foreach (var tool in new[] { "run_command", "write_file", "edit_file", "call_mcp_tool", "invoke_subagent", "search_web" })
+        finally
         {
-            var ev = AgyEvent("PreToolUse");
-            ev["toolCall"] = new JsonObject { ["id"] = "tc", ["name"] = tool, ["args"] = new JsonObject() };
-            var res = JsonNode.Parse(RunHeadless("PreToolUse", ev))!.AsObject();
-            Assert.Equal("deny", res["decision"]!.GetValue<string>());
-        }
-
-        // read_file inside scope on a non-secret file passes.
-        var okRead = AgyEvent("PreToolUse");
-        okRead["toolCall"] = new JsonObject { ["id"] = "tc", ["name"] = "read_file", ["args"] = new JsonObject { ["Path"] = Path.Combine(scope, "retry.txt") } };
-        Assert.Equal("{}", RunHeadless("PreToolUse", okRead));
-
-        // read_file outside scope or on a secret file is denied.
-        foreach (var badPath in new[] { Path.Combine(temp.Home.Root, "outside.txt"), "../outside.txt", Path.Combine(scope, ".env"), Path.Combine(scope, "sub", "id_rsa"), "" })
-        {
-            var ev = AgyEvent("PreToolUse");
-            ev["toolCall"] = new JsonObject { ["id"] = "tc", ["name"] = "read_file", ["args"] = new JsonObject { ["Path"] = badPath } };
-            var res = JsonNode.Parse(RunHeadless("PreToolUse", ev))!.AsObject();
-            Assert.Equal("deny", res["decision"]!.GetValue<string>());
+            Environment.SetEnvironmentVariable(AgyProcessRunner.ScopeEnvironmentVariable, prevScope);
+            Environment.SetEnvironmentVariable(AgyProcessRunner.AllowlistEnvironmentVariable, prevAllow);
         }
     }
 }

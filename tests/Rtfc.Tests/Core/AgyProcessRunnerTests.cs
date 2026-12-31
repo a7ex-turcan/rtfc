@@ -51,8 +51,11 @@ public class AgyProcessRunnerTests
         Assert.Contains("execute_url(*)", deny);
         Assert.Contains("download_url(*)", deny);
         Assert.Contains($"read_file({normScope}/.env)", deny);
+        Assert.Contains($"read_file({normScope}/*.pem)", deny);
         Assert.Contains($"read_file({normScope}/**/*.pem)", deny);
         Assert.Contains($"read_file({normScope}/**/.ssh/**)", deny);
+        Assert.Contains($"read_file({normScope}/**/*secret*/**)", deny);
+        Assert.Contains($"read_file({normScope}/**/*credentials*/**)", deny);
 
         Assert.DoesNotContain(args, a => a.Contains("dangerously", StringComparison.OrdinalIgnoreCase));
         Assert.DoesNotContain("--mode", args);
@@ -106,15 +109,17 @@ public class AgyProcessRunnerTests
     [InlineData("nested/.aws/config", true)]
     [InlineData("app_credentials.json", true)]
     [InlineData("db_secret.yaml", true)]
+    [InlineData("k8s/secrets/prod.yaml", true)]
+    [InlineData("deploy/credentials/db.json", true)]
     [InlineData("infra/prod.tfstate", true)]
     [InlineData("src/retry.cs", false)]
     [InlineData("docs/README.md", false)]
     [InlineData(".editorconfig", false)]
-    public void Secret_paths_are_recognized_at_any_depth(string relativePath, bool secret) =>
+    public void Secret_paths_are_recognized_at_any_depth_including_secret_folders(string relativePath, bool secret) =>
         Assert.Equal(secret, AgyProcessRunner.IsSecretPath(relativePath));
 
     [Fact]
-    public void Path_guard_allows_only_non_secret_paths_inside_scope_and_file_index_omits_secrets()
+    public void Path_guard_enforces_canonical_absolute_paths_allowlist_and_fenced_file_listing()
     {
         using var temp = new TempHome();
         var scope = Path.Combine(temp.Home.Root, "scope");
@@ -122,74 +127,142 @@ public class AgyProcessRunnerTests
         Directory.CreateDirectory(Path.Combine(scope, "src"));
         Directory.CreateDirectory(Path.Combine(scope, ".git"));
         Directory.CreateDirectory(Path.Combine(scope, ".ssh"));
+        Directory.CreateDirectory(Path.Combine(scope, "k8s", "secrets"));
         File.WriteAllText(outside, "OUTSIDE_SECRET");
-        File.WriteAllText(Path.Combine(scope, "README.md"), "docs");
-        File.WriteAllText(Path.Combine(scope, "src", "Retry.cs"), "code");
+        var readme = Path.Combine(scope, "README.md");
+        var retry = Path.Combine(scope, "src", "Retry.cs");
+        var unindexed = Path.Combine(scope, "src", "Extra.cs");
+        File.WriteAllText(readme, "docs");
+        File.WriteAllText(retry, "code");
+        File.WriteAllText(unindexed, "extra");
         File.WriteAllText(Path.Combine(scope, ".env"), "DB_PASSWORD=123");
         File.WriteAllText(Path.Combine(scope, ".git", "config"), "git");
         File.WriteAllText(Path.Combine(scope, ".ssh", "id_rsa"), "key");
+        File.WriteAllText(Path.Combine(scope, "k8s", "secrets", "prod.yaml"), "token: abc");
 
-        Assert.True(AgyProcessRunner.IsAllowedPath(scope, Path.Combine(scope, "README.md"), out _));
-        Assert.True(AgyProcessRunner.IsAllowedPath(scope, "src/Retry.cs", out _));
+        Assert.True(AgyProcessRunner.IsAllowedPath(scope, readme, out _));
+        Assert.True(AgyProcessRunner.IsAllowedPath(scope, retry, out _));
+
+        // Relative, expandable, traversal, directory, non-existent, outside, and secret/secret-folder paths are denied.
+        Assert.False(AgyProcessRunner.IsAllowedPath(scope, "src/Retry.cs", out _));
+        Assert.False(AgyProcessRunner.IsAllowedPath(scope, "~/.ssh/config", out _));
+        Assert.False(AgyProcessRunner.IsAllowedPath(scope, "file:///etc/passwd", out _));
+        Assert.False(AgyProcessRunner.IsAllowedPath(scope, "$HOME/.netrc", out _));
+        Assert.False(AgyProcessRunner.IsAllowedPath(scope, "%USERPROFILE%\\file.txt", out _));
+        Assert.False(AgyProcessRunner.IsAllowedPath(scope, Path.Combine(scope, "src", "..", "README.md"), out _));
         Assert.False(AgyProcessRunner.IsAllowedPath(scope, outside, out var outsideReason));
         Assert.Contains("outside the allowed scope", outsideReason);
-        Assert.False(AgyProcessRunner.IsAllowedPath(scope, "../outside.txt", out _));
+        Assert.False(AgyProcessRunner.IsAllowedPath(scope, scope, out _));
+        Assert.False(AgyProcessRunner.IsAllowedPath(scope, Path.Combine(scope, "src"), out _));
+        Assert.False(AgyProcessRunner.IsAllowedPath(scope, Path.Combine(scope, "missing.txt"), out _));
         Assert.False(AgyProcessRunner.IsAllowedPath(scope, Path.Combine(scope, ".env"), out var secretReason));
         Assert.Contains("secrets", secretReason);
+        Assert.False(AgyProcessRunner.IsAllowedPath(scope, Path.Combine(scope, "k8s", "secrets", "prod.yaml"), out _));
         Assert.False(AgyProcessRunner.IsAllowedPath(scope, Path.Combine(scope, ".ssh", "id_rsa"), out _));
         Assert.False(AgyProcessRunner.IsAllowedPath(scope, "", out _));
 
-        var (files, omitted) = AgyProcessRunner.CollectSafeFiles(scope);
-        Assert.Equal(0, omitted);
-        Assert.Equal(["README.md", "src/Retry.cs"], files);
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.False(AgyProcessRunner.IsAllowedPath(scope, Path.Combine(scope, ".env::$DATA"), out _));
+            Assert.False(AgyProcessRunner.IsAllowedPath(scope, readme + "::$DATA", out _));
+            Assert.False(AgyProcessRunner.IsAllowedPath(scope, @"\\?\" + readme, out _));
+        }
 
-        var userEvent = JsonNode.Parse(AgyProcessRunner.BuildUserEvent(MakeRequest(scope)))!.AsObject();
+        // CollectSafeFiles stops at maxFiles and marks Truncated without scanning further.
+        var capped = AgyProcessRunner.CollectSafeFiles(scope, maxFiles: 2, Ct);
+        Assert.True(capped.Truncated);
+        Assert.Equal(2, capped.Files.Count);
+
+        var fullIndex = AgyProcessRunner.CollectSafeFiles(scope, maxFiles: 50, Ct);
+        Assert.False(fullIndex.Truncated);
+        Assert.Equal(["README.md", "src/Extra.cs", "src/Retry.cs"], fullIndex.Files.Select(f => f.RelativePath).ToArray());
+
+        // Exact allowlist enforces membership and fails closed when unreadable.
+        var allowlistPath = Path.Combine(temp.Home.Root, "allow.txt");
+        File.WriteAllLines(allowlistPath, [ProjectPaths.Key(fullIndex.Files[0].CanonicalPath)]);
+        Assert.True(AgyProcessRunner.IsAllowedPath(scope, readme, allowlistPath, out _));
+        Assert.False(AgyProcessRunner.IsAllowedPath(scope, retry, allowlistPath, out var notListed));
+        Assert.Contains("allow", notListed, StringComparison.OrdinalIgnoreCase);
+        Assert.False(AgyProcessRunner.IsAllowedPath(scope, readme, Path.Combine(temp.Home.Root, "missing-allow.txt"), out _));
+
+        // Prompt fences the file list as untrusted data.
+        var userEvent = JsonNode.Parse(AgyProcessRunner.BuildUserEvent(MakeRequest(scope), fullIndex))!.AsObject();
         Assert.Equal("user", userEvent["event"]!.GetValue<string>());
         var content = userEvent["message"]!["content"]!.GetValue<string>();
-        Assert.Contains("README.md", content);
-        Assert.Contains("src/Retry.cs", content);
+        Assert.Contains("<workspace_files untrusted_names=\"true\">", content);
+        Assert.Contains("</workspace_files>", content);
+        Assert.Contains(fullIndex.Files[0].CanonicalPath, content);
         Assert.DoesNotContain(".env", content);
         Assert.DoesNotContain("id_rsa", content);
+        Assert.DoesNotContain("prod.yaml", content);
         Assert.Contains("<contact_message", content);
     }
 
     [Fact]
-    public void Path_guard_rejects_symlink_escapes_and_file_index_avoids_symlink_cycles()
+    public void Path_guard_handles_symlinked_scope_rejects_chained_symlink_escapes_and_avoids_cycles()
     {
         using var temp = new TempHome();
-        var scope = Path.Combine(temp.Home.Root, "scope");
+        var realScope = Path.Combine(temp.Home.Root, "real-scope");
+        var scopeLink = Path.Combine(temp.Home.Root, "linked-scope");
         var outsideDir = Path.Combine(temp.Home.Root, "outside");
-        Directory.CreateDirectory(scope);
+        Directory.CreateDirectory(realScope);
         Directory.CreateDirectory(outsideDir);
-        File.WriteAllText(Path.Combine(scope, "ok.txt"), "ok");
-        var outsideFile = Path.Combine(outsideDir, "secret.txt");
+        var okFile = Path.Combine(realScope, "ok.txt");
+        File.WriteAllText(okFile, "ok");
+        var outsideFile = Path.Combine(outsideDir, "outside-note.txt");
         File.WriteAllText(outsideFile, "OUTSIDE");
 
-        var fileLink = Path.Combine(scope, "escape-file.txt");
-        var dirLink = Path.Combine(scope, "escape-dir");
-        var loopLink = Path.Combine(scope, "loop-dir");
+        var fileLink = Path.Combine(realScope, "escape-file.txt");
+        var dirLink = Path.Combine(realScope, "escape-dir");
+        var chainedLink = Path.Combine(realScope, "chained-note.txt");
+        var loopLink = Path.Combine(realScope, "loop-dir");
         try
         {
+            Directory.CreateSymbolicLink(scopeLink, realScope);
             File.CreateSymbolicLink(fileLink, outsideFile);
             Directory.CreateSymbolicLink(dirLink, outsideDir);
-            Directory.CreateSymbolicLink(loopLink, scope);
+            // Symlink whose target runs through another symlink inside scope (escape-dir -> outsideDir).
+            File.CreateSymbolicLink(chainedLink, Path.Combine("escape-dir", "outside-note.txt"));
+            Directory.CreateSymbolicLink(loopLink, realScope);
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
         {
             return; // Windows without Developer Mode / SeCreateSymbolicLinkPrivilege
         }
 
-        Assert.False(AgyProcessRunner.IsAllowedPath(scope, fileLink, out var fileReason));
-        Assert.Contains("symlink target", fileReason);
+        // Scope reached through a symlink allows reading both through the link and through the canonical path.
+        Assert.True(AgyProcessRunner.IsAllowedPath(scopeLink, okFile, out _));
+        Assert.True(AgyProcessRunner.IsAllowedPath(scopeLink, Path.Combine(scopeLink, "ok.txt"), out _));
 
-        // Intermediate directory symlink escaping scope (including a non-existent child path through it).
-        Assert.False(AgyProcessRunner.IsAllowedPath(scope, Path.Combine(dirLink, "secret.txt"), out var dirReason));
-        Assert.Contains("symlink target", dirReason);
-        Assert.False(AgyProcessRunner.IsAllowedPath(scope, Path.Combine(dirLink, "future.txt"), out _));
+        // Direct escape, intermediate directory escape, chained symlink escape, and '..' after symlink are all denied.
+        Assert.False(AgyProcessRunner.IsAllowedPath(realScope, fileLink, out var fileReason));
+        Assert.Contains("outside the allowed scope", fileReason);
+        Assert.False(AgyProcessRunner.IsAllowedPath(realScope, Path.Combine(dirLink, "outside-note.txt"), out var dirReason));
+        Assert.Contains("outside the allowed scope", dirReason);
+        Assert.False(AgyProcessRunner.IsAllowedPath(realScope, chainedLink, out var chainedReason));
+        Assert.Contains("outside the allowed scope", chainedReason);
+        Assert.False(AgyProcessRunner.IsAllowedPath(realScope, Path.Combine(dirLink, "..", "real-scope", "ok.txt"), out var dotDotReason));
+        Assert.Contains("..", dotDotReason);
 
-        // Safe file index terminates cleanly despite the intra-scope directory symlink cycle and omits escape links.
-        var (files, _) = AgyProcessRunner.CollectSafeFiles(scope);
-        Assert.Equal(["ok.txt"], files);
+        // Safe file index terminates cleanly despite the intra-scope directory symlink cycle and omits every escape link.
+        var index = AgyProcessRunner.CollectSafeFiles(scopeLink, maxFiles: 50, Ct);
+        Assert.Equal(["ok.txt"], index.Files.Select(f => f.RelativePath).ToArray());
+    }
+
+    [Fact]
+    public async Task Scopes_with_glob_characters_are_refused_and_walk_honours_cancellation()
+    {
+        using var temp = new TempHome();
+        var globScope = Path.Combine(temp.Home.Root, "app [old]");
+        Directory.CreateDirectory(globScope);
+
+        var result = await new AgyProcessRunner("agy").RunAsync(MakeRequest(globScope), Ct);
+        Assert.False(result.Succeeded);
+        Assert.Contains("unsupported", result.Error);
+
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        Assert.Throws<OperationCanceledException>(() => AgyProcessRunner.CollectSafeFiles(temp.Home.Root, maxFiles: 50, cancelled.Token));
     }
 
     [Fact]
@@ -218,11 +291,11 @@ public class AgyProcessRunnerTests
     }
 
     [Fact]
-    public async Task The_process_runs_in_the_scope_sets_headless_scope_strips_session_vars_and_reads_stream_json_stdin()
+    public async Task The_process_runs_in_the_scope_sets_headless_scope_and_allowlist_strips_session_vars_and_handles_early_exit()
     {
         if (OperatingSystem.IsWindows())
         {
-            return; // the fake agy is a bash script
+            return; // the fake agy scripts use bash
         }
 
         using var temp = new TempHome();
@@ -234,7 +307,8 @@ public class AgyProcessRunnerTests
             #!/bin/bash
             printf '%s\n' "$PWD" > "{{{temp.Home.Root}}}/cwd"
             printf '%s\n' "$@" > "{{{temp.Home.Root}}}/args"
-            printf '%s|%s|%s\n' "${ANTIGRAVITY_CONVERSATION_ID:-unset}" "${CLAUDECODE:-unset}" "${RTFC_HEADLESS_SCOPE:-unset}" > "{{{temp.Home.Root}}}/env"
+            printf '%s|%s|%s|%s\n' "${ANTIGRAVITY_CONVERSATION_ID:-unset}" "${CLAUDECODE:-unset}" "${RTFC_HEADLESS_SCOPE:-unset}" "${RTFC_HEADLESS_ALLOWLIST:-unset}" > "{{{temp.Home.Root}}}/env"
+            cp "$RTFC_HEADLESS_ALLOWLIST" "{{{temp.Home.Root}}}/allowlist-copy"
             cat > "{{{temp.Home.Root}}}/stdin"
             printf '{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"Five attempts."}}\n'
             """, Ct);
@@ -255,8 +329,25 @@ public class AgyProcessRunnerTests
             var envParts = (await File.ReadAllTextAsync(Path.Combine(temp.Home.Root, "env"), Ct)).Trim().Split('|');
             Assert.Equal("unset", envParts[0]);
             Assert.Equal("unset", envParts[1]);
-            Assert.Equal(ProjectPaths.Key(scope), ProjectPaths.Key(envParts[2]));
+            Assert.True(CanonicalPath.TryResolve(scope, out var canonicalScope));
+            Assert.Equal(ProjectPaths.Key(canonicalScope), ProjectPaths.Key(envParts[2]));
+            Assert.False(File.Exists(envParts[3])); // temp allowlist deleted after run
+            Assert.Contains("retry.txt", await File.ReadAllTextAsync(Path.Combine(temp.Home.Root, "allowlist-copy"), Ct));
             Assert.Contains("retry.txt", await File.ReadAllTextAsync(Path.Combine(temp.Home.Root, "stdin"), Ct));
+
+            // Early exit before reading stdin (broken pipe) still parses stdout and keeps the install hint.
+            var earlyExit = Path.Combine(temp.Home.Root, "agy-early");
+            await File.WriteAllTextAsync(earlyExit, """
+                #!/bin/bash
+                exec <&-
+                printf '{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"unknown agent \"rtfc-headless\""}}\n'
+                exit 1
+                """, Ct);
+            File.SetUnixFileMode(earlyExit, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+            var earlyResult = await new AgyProcessRunner(earlyExit).RunAsync(MakeRequest(scope), Ct);
+            Assert.False(earlyResult.Succeeded);
+            Assert.Contains("agy plugin install", earlyResult.Error);
         }
         finally
         {
