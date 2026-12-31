@@ -139,6 +139,8 @@ public class AgyProcessRunnerTests
         File.WriteAllText(Path.Combine(scope, ".git", "config"), "git");
         File.WriteAllText(Path.Combine(scope, ".ssh", "id_rsa"), "key");
         File.WriteAllText(Path.Combine(scope, "k8s", "secrets", "prod.yaml"), "token: abc");
+        File.WriteAllText(Path.Combine(scope, "Foo$Bar.txt"), "dollar");
+        File.WriteAllText(Path.Combine(scope, "100%.txt"), "percent");
 
         Assert.True(AgyProcessRunner.IsAllowedPath(scope, readme, out _));
         Assert.True(AgyProcessRunner.IsAllowedPath(scope, retry, out _));
@@ -166,6 +168,20 @@ public class AgyProcessRunnerTests
             Assert.False(AgyProcessRunner.IsAllowedPath(scope, Path.Combine(scope, ".env::$DATA"), out _));
             Assert.False(AgyProcessRunner.IsAllowedPath(scope, readme + "::$DATA", out _));
             Assert.False(AgyProcessRunner.IsAllowedPath(scope, @"\\?\" + readme, out _));
+
+            // UNC paths (including non-routable hosts) must be denied immediately before any CreateFileW/SMB call.
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            Assert.False(AgyProcessRunner.IsAllowedPath(scope, @"\\192.0.2.1\share\notes.txt", out var uncReason));
+            Assert.False(AgyProcessRunner.IsAllowedPath(scope, @"\\localhost\c$\Windows\win.ini", out _));
+            sw.Stop();
+            Assert.Contains("UNC", uncReason);
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"UNC check took {sw.Elapsed}, suggesting a filesystem open occurred");
+        }
+        else
+        {
+            // Automounter-style out-of-scope paths must be rejected lexically without calling realpath.
+            Assert.False(AgyProcessRunner.IsAllowedPath(scope, "/net/192.0.2.1/share/notes.txt", out var netReason));
+            Assert.Contains("outside the allowed scope", netReason);
         }
 
         // CollectSafeFiles stops at maxFiles and marks Truncated without scanning further.
@@ -175,6 +191,7 @@ public class AgyProcessRunnerTests
 
         var fullIndex = AgyProcessRunner.CollectSafeFiles(scope, maxFiles: 50, Ct);
         Assert.False(fullIndex.Truncated);
+        // Names containing '$' or '%' are omitted from the listing because the hook rejects expansion characters.
         Assert.Equal(["README.md", "src/Extra.cs", "src/Retry.cs"], fullIndex.Files.Select(f => f.RelativePath).ToArray());
 
         // Exact allowlist enforces membership and fails closed when unreadable.
@@ -250,15 +267,18 @@ public class AgyProcessRunnerTests
     }
 
     [Fact]
-    public async Task Scopes_with_glob_characters_are_refused_and_walk_honours_cancellation()
+    public async Task Scopes_with_glob_or_expansion_characters_are_refused_and_walk_honours_cancellation()
     {
         using var temp = new TempHome();
-        var globScope = Path.Combine(temp.Home.Root, "app [old]");
-        Directory.CreateDirectory(globScope);
+        foreach (var badName in new[] { "app [old]", "proj$1", "sale%50" })
+        {
+            var badScope = Path.Combine(temp.Home.Root, badName);
+            Directory.CreateDirectory(badScope);
 
-        var result = await new AgyProcessRunner("agy").RunAsync(MakeRequest(globScope), Ct);
-        Assert.False(result.Succeeded);
-        Assert.Contains("unsupported", result.Error);
+            var result = await new AgyProcessRunner("agy").RunAsync(MakeRequest(badScope), Ct);
+            Assert.False(result.Succeeded);
+            Assert.Contains("unsupported", result.Error);
+        }
 
         using var cancelled = new CancellationTokenSource();
         cancelled.Cancel();

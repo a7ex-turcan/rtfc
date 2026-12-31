@@ -1058,6 +1058,12 @@ public static class Commands
                 return;
             }
 
+            if (string.IsNullOrWhiteSpace(scope) || string.IsNullOrWhiteSpace(allowlistPath))
+            {
+                Deny("rtfc headless: both scope and allowlist must be configured.");
+                return;
+            }
+
             if (!AgyProcessRunner.IsAllowedPath(scope, path, allowlistPath, out var reason))
             {
                 Deny(reason ?? "rtfc headless: path is not allowed.");

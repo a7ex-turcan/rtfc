@@ -798,6 +798,12 @@ public class HookTests
                 var res = JsonNode.Parse(RunPayload(ev))!.AsObject();
                 Assert.Equal("deny", res["decision"]!.GetValue<string>());
             }
+            // Setting only RTFC_HEADLESS_SCOPE without RTFC_HEADLESS_ALLOWLIST (or vice versa) fails closed.
+            Environment.SetEnvironmentVariable(AgyProcessRunner.AllowlistEnvironmentVariable, null);
+            Assert.Equal("deny", JsonNode.Parse(RunPayload(okRead))!["decision"]!.GetValue<string>());
+            Environment.SetEnvironmentVariable(AgyProcessRunner.ScopeEnvironmentVariable, null);
+            Environment.SetEnvironmentVariable(AgyProcessRunner.AllowlistEnvironmentVariable, allowlistPath);
+            Assert.Equal("deny", JsonNode.Parse(RunPayload(okRead))!["decision"]!.GetValue<string>());
         }
         finally
         {

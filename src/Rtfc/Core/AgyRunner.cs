@@ -27,7 +27,7 @@ public sealed class AgyProcessRunner(string executable, string? model = null) : 
     public const string AllowlistEnvironmentVariable = "RTFC_HEADLESS_ALLOWLIST";
     public const int MaxListedFiles = 400;
 
-    private static readonly char[] UnsupportedScopeChars = ['*', '?', '[', ']', '{', '}', '(', ')', '<', '>'];
+    private static readonly char[] UnsupportedScopeChars = ['*', '?', '[', ']', '{', '}', '(', ')', '<', '>', '$', '%'];
 
     private static readonly HashSet<string> SkippedDirectories = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -60,9 +60,9 @@ public sealed class AgyProcessRunner(string executable, string? model = null) : 
     public static bool HasUnsupportedScopeCharacters(string path) =>
         path.IndexOfAny(UnsupportedScopeChars) >= 0 || path.Any(char.IsControl);
 
-    /// <summary>True when a file or folder name contains control characters or angle brackets that could disrupt prompt framing.</summary>
+    /// <summary>True when a file or folder name contains control characters, angle brackets, or expansion characters (<c>$</c>, <c>%</c>).</summary>
     public static bool HasUnsafeFileNameCharacters(string name) =>
-        name.Any(c => char.IsControl(c) || c is '<' or '>');
+        name.Any(c => char.IsControl(c) || c is '<' or '>' or '$' or '%');
 
     /// <summary>Permission deny rules relative to <paramref name="scope"/>, in Antigravity's <c>action(target)</c> syntax.</summary>
     public static IReadOnlyList<string> DenyRules(string scope)
@@ -241,7 +241,8 @@ public sealed class AgyProcessRunner(string executable, string? model = null) : 
             return false;
         }
 
-        if (OperatingSystem.IsWindows())
+        var isWindows = OperatingSystem.IsWindows();
+        if (isWindows)
         {
             if (candidatePath.StartsWith(@"\\?\", StringComparison.Ordinal)
                 || candidatePath.StartsWith(@"\\.\", StringComparison.Ordinal))
@@ -256,6 +257,16 @@ public sealed class AgyProcessRunner(string executable, string? model = null) : 
                 denialReason = "rtfc headless: alternate data stream paths are denied.";
                 return false;
             }
+
+            // Reject UNC paths before any filesystem call (prevents SMB/WebDAV NTLM hash leaks) unless scope is UNC.
+            var candidateIsUnc = candidatePath.StartsWith(@"\\", StringComparison.Ordinal)
+                || candidatePath.StartsWith("//", StringComparison.Ordinal);
+            var scopeIsUnc = canonicalScope.StartsWith(@"\\", StringComparison.Ordinal);
+            if (candidateIsUnc && !scopeIsUnc)
+            {
+                denialReason = "rtfc headless: UNC paths are denied.";
+                return false;
+            }
         }
 
         foreach (var segment in candidatePath.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries))
@@ -263,6 +274,47 @@ public sealed class AgyProcessRunner(string executable, string? model = null) : 
             if (segment == "..")
             {
                 denialReason = "rtfc headless: parent-directory traversal ('..') is denied.";
+                return false;
+            }
+        }
+
+        // Check lexical containment (and allowlist membership when in canonical form) BEFORE any OS filesystem call
+        // on candidatePath, so an out-of-scope path (e.g. Windows UNC or macOS /net/...) is never opened or stat'd.
+        string lexicalCandidate;
+        try
+        {
+            lexicalCandidate = Path.GetFullPath(candidatePath);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            denialReason = "rtfc headless: invalid path.";
+            return false;
+        }
+
+        var canonicalScopeKey = ProjectPaths.Key(canonicalScope);
+        var lexicalScopeKey = ProjectPaths.Key(scope);
+        var lexicalCandidateKey = ProjectPaths.Key(lexicalCandidate);
+        var inCanonicalLexically = ProjectPaths.Contains(canonicalScopeKey, lexicalCandidateKey) && lexicalCandidateKey != canonicalScopeKey;
+        var inScopeAliasLexically = ProjectPaths.Contains(lexicalScopeKey, lexicalCandidateKey) && lexicalCandidateKey != lexicalScopeKey;
+        if (!inCanonicalLexically && !inScopeAliasLexically)
+        {
+            denialReason = "rtfc headless: path is outside the allowed scope.";
+            return false;
+        }
+
+        HashSet<string>? allowed = null;
+        if (!string.IsNullOrEmpty(allowlistPath))
+        {
+            allowed = TryReadAllowlist(allowlistPath);
+            if (allowed is null)
+            {
+                denialReason = "rtfc headless: allowlist could not be read.";
+                return false;
+            }
+
+            if (inCanonicalLexically && !allowed.Contains(lexicalCandidateKey))
+            {
+                denialReason = "rtfc headless: file is not in the allowed workspace file list.";
                 return false;
             }
         }
@@ -279,9 +331,8 @@ public sealed class AgyProcessRunner(string executable, string? model = null) : 
             return false;
         }
 
-        var scopeKey = ProjectPaths.Key(canonicalScope);
         var candidateKey = ProjectPaths.Key(canonicalCandidate);
-        if (!ProjectPaths.Contains(scopeKey, candidateKey) || scopeKey == candidateKey)
+        if (!ProjectPaths.Contains(canonicalScopeKey, candidateKey) || canonicalScopeKey == candidateKey)
         {
             denialReason = "rtfc headless: path is outside the allowed scope.";
             return false;
@@ -294,20 +345,10 @@ public sealed class AgyProcessRunner(string executable, string? model = null) : 
             return false;
         }
 
-        if (!string.IsNullOrEmpty(allowlistPath))
+        if (allowed is not null && !allowed.Contains(candidateKey))
         {
-            var allowed = TryReadAllowlist(allowlistPath);
-            if (allowed is null)
-            {
-                denialReason = "rtfc headless: allowlist could not be read.";
-                return false;
-            }
-
-            if (!allowed.Contains(candidateKey))
-            {
-                denialReason = "rtfc headless: file is not in the allowed workspace file list.";
-                return false;
-            }
+            denialReason = "rtfc headless: file is not in the allowed workspace file list.";
+            return false;
         }
 
         denialReason = null;
@@ -469,9 +510,10 @@ public sealed class AgyProcessRunner(string executable, string? model = null) : 
 
         if (HasUnsupportedScopeCharacters(canonicalScope))
         {
-            return ClaudeRunResult.Failure("auto-answer scope contains characters unsupported by the agy runner (* ? [ ] { } ( ) < > or control characters); choose a plain directory path");
+            return ClaudeRunResult.Failure("auto-answer scope contains characters unsupported by the agy runner (* ? [ ] { } ( ) < > $ % or control characters); choose a plain directory path");
         }
 
+        var elapsed = Stopwatch.StartNew();
         SafeFileIndex index;
         using (var walkTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
         {
@@ -487,6 +529,17 @@ public sealed class AgyProcessRunner(string executable, string? model = null) : 
                     : ClaudeRunResult.Failure($"timed out while indexing scope after {request.Timeout.TotalSeconds.ToString("0", CultureInfo.InvariantCulture)}s");
             }
         }
+
+        var remaining = request.Timeout - elapsed.Elapsed;
+        if (remaining <= TimeSpan.Zero)
+        {
+            return ClaudeRunResult.Failure($"timed out while indexing scope after {request.Timeout.TotalSeconds.ToString("0", CultureInfo.InvariantCulture)}s");
+        }
+
+        // Keep both agy's --print-timeout and the hard kill inside the single wall-clock cap (spec §7.4).
+        var agyPrintTimeout = remaining > TimeSpan.FromSeconds(3)
+            ? remaining - TimeSpan.FromSeconds(2)
+            : TimeSpan.FromSeconds(1);
 
         var userEvent = BuildUserEvent(request with { WorkingDirectory = canonicalScope }, index);
         var allowlistPath = WriteAllowlistFile(index.Files);
@@ -504,7 +557,7 @@ public sealed class AgyProcessRunner(string executable, string? model = null) : 
                 StandardOutputEncoding = Encoding.UTF8,
                 StandardErrorEncoding = Encoding.UTF8,
             };
-            foreach (var argument in Arguments(request with { WorkingDirectory = canonicalScope }, model))
+            foreach (var argument in Arguments(request with { WorkingDirectory = canonicalScope, Timeout = agyPrintTimeout }, model))
             {
                 start.ArgumentList.Add(argument);
             }
@@ -531,8 +584,8 @@ public sealed class AgyProcessRunner(string executable, string? model = null) : 
             using (process)
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                // Give agy's own --print-timeout a short grace window to emit its result before hard-killing the tree.
-                timeout.CancelAfter(request.Timeout + TimeSpan.FromSeconds(10));
+                var killRemaining = request.Timeout - elapsed.Elapsed;
+                timeout.CancelAfter(killRemaining > TimeSpan.Zero ? killRemaining : TimeSpan.FromMilliseconds(1));
                 try
                 {
                     var stdout = process.StandardOutput.ReadToEndAsync(timeout.Token);
