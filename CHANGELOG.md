@@ -24,18 +24,21 @@ below as its notes. GitHub Releases only: rtfc is not on NuGet, by decision.
 
 - Native Antigravity (`agy`) plugin bundle at `plugin-agy/` (`plugin.json`, `mcp_config.json`,
   root `hooks.json`, `rules/AGENTS.md`, and read-only `rtfc-contacts`, `rtfc-inbox`, and
-  `rtfc-sources` skills), keeping all management commands CLI-only.
+  `rtfc-sources` skills), keeping all management commands unconditionally CLI-only.
 - Antigravity lifecycle hook support in `rtfc hook` (camelCase `conversationId` /
-  `hookEventName` payloads): `PreInvocation` injects a debounced inbox notice from
-  `status.json` when new messages, source items, or warnings arrive; `SessionStart` and
-  `Stop` track session activity; `PreToolUse` enforces any active accept gate using
-  Antigravity's strict protojson schema.
+  `hookEventName` payloads): `PreInvocation` injects a nudge from `status.json` whenever
+  new messages, source events, or warnings arrive (debounced by opaque item/warning tokens
+  so dismissing one item never re-announces another); `PreToolUse` on `call_mcp_tool`
+  enforces `force_ask` on `send` and `inbox_reply` so outbound text always prompts for
+  review; `SessionStart` and `Stop` track session activity.
+- Standard MCP `roots/list` and `notifications/roots/list_changed` workspace discovery in
+  `rtfc mcp` when `CLAUDE_PROJECT_DIR` is not set, so Antigravity registers the active
+  workspace rather than the language server's working directory (without registering a
+  Claude Code push channel session).
 - `rtfc statusline install --agy` and `uninstall --agy`, targeting
   `~/.gemini/antigravity-cli/settings.json` with `stack_with_default: true`.
 - Project source subscriptions are now read from `<project>/.agents/rtfc.local.json` as well
   as `<project>/.claude/rtfc.local.json` (reporting an error if both exist).
-- `rtfc mcp` falls back to `ANTIGRAVITY_CONVERSATION_ID` when `CLAUDE_CODE_SESSION_ID` is not
-  set.
 
 ## [0.18.1] - 2026-12-24
 

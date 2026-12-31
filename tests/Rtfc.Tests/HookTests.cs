@@ -452,7 +452,7 @@ public class HookTests
         new() { ["conversationId"] = conversation, ["hookEventName"] = name };
 
     [Fact]
-    public void Antigravity_pre_invocation_nudges_once_for_waiting_items_and_repeats_only_when_status_changes()
+    public void Antigravity_pre_invocation_nudges_only_for_genuinely_new_items_and_never_reannounces_after_dismissal()
     {
         using var temp = new TempHome();
         var project = Path.Combine(temp.Home.Root, "payments-api");
@@ -466,12 +466,12 @@ public class HookTests
         pre["cwd"] = project;
         Assert.Equal((0, "{}\n"), (Hook(temp, pre).Code, Hook(temp, pre).Output.ReplaceLineEndings("\n")));
 
-        // Waiting contact message and project ticket nudge once on invocation 0.
+        // Waiting contact message A from alice and a ticket nudge once on invocation 0.
         StatusFile.Write(temp.Home.StatusPath, new StatusSnapshot(
-            new StatusGlobal(1, ["claude"]),
+            new StatusGlobal(1, ["alice"], Attention: ["m:01A"]),
             new Dictionary<string, ProjectStatus>(StringComparer.Ordinal)
             {
-                [key] = new("payments-api", 0, [], Tickets: 2),
+                [key] = new("payments-api", 0, [], Tickets: 1, Attention: ["s:01T:aaaa"]),
             },
             Away: false));
 
@@ -479,29 +479,58 @@ public class HookTests
         Assert.Equal(0, code);
         var parsed = JsonNode.Parse(output)!.AsObject();
         var sys = parsed["injectSteps"]![0]!["systemMessage"]!.AsObject();
-        Assert.Contains("📨 1 · claude", sys["systemMessage"]!.GetValue<string>());
-        Assert.Contains("🎫 2", sys["systemMessage"]!.GetValue<string>());
-        Assert.Equal("**rtfc:** 📨 1 · claude  🎫 2", sys["metadata"]!["user_markdown"]!.GetValue<string>());
+        Assert.Contains("📨 1 · alice", sys["systemMessage"]!.GetValue<string>());
+        Assert.Contains("🎫 1", sys["systemMessage"]!.GetValue<string>());
+        Assert.Equal("**rtfc:** 📨 1 · alice  🎫 1", sys["metadata"]!["user_markdown"]!.GetValue<string>());
 
-        // Repeating the same turn or next turn with unchanged status does not nag again.
+        // Repeating the same turn or next turn with unchanged items does not nag again.
         Assert.Equal("{}", Hook(temp, pre).Output.Trim());
 
         // Follow-up model calls inside a turn (invocationNum > 0) always return {} quickly.
         pre["invocationNum"] = 1;
         Assert.Equal("{}", Hook(temp, pre).Output.Trim());
 
-        // When status changes, invocation 0 nudges with the updated summary.
-        StatusFile.Write(temp.Home.StatusPath, new StatusSnapshot(new StatusGlobal(2, ["claude", "sasha"]), [], Away: false));
+        // A second message B from bob arrives: nudges.
+        StatusFile.Write(temp.Home.StatusPath, new StatusSnapshot(
+            new StatusGlobal(2, ["alice", "bob"], Attention: ["m:01A", "m:01B"]),
+            [],
+            Away: false));
         pre["invocationNum"] = 0;
         var updated = JsonNode.Parse(Hook(temp, pre).Output)!.AsObject();
-        Assert.Equal("**rtfc:** 📨 2 · claude, sasha", updated["injectSteps"]![0]!["systemMessage"]!["metadata"]!["user_markdown"]!.GetValue<string>());
+        Assert.Equal("**rtfc:** 📨 2 · alice, bob", updated["injectSteps"]![0]!["systemMessage"]!["metadata"]!["user_markdown"]!.GetValue<string>());
 
-        // Once cleared, a later message nudges again.
+        // Dismissing bob's message leaves only alice's already-announced A: must NOT re-nudge even though summary changed.
+        StatusFile.Write(temp.Home.StatusPath, new StatusSnapshot(
+            new StatusGlobal(1, ["alice"], Attention: ["m:01A"]),
+            [],
+            Away: false));
+        Assert.Equal("{}", Hook(temp, pre).Output.Trim());
+
+        // Dismissing A elsewhere and receiving a brand-new message C from alice keeps the summary "📨 1 · alice": MUST nudge for C.
+        StatusFile.Write(temp.Home.StatusPath, new StatusSnapshot(
+            new StatusGlobal(1, ["alice"], Attention: ["m:01C"]),
+            [],
+            Away: false));
+        var forC = JsonNode.Parse(Hook(temp, pre).Output)!.AsObject();
+        Assert.Equal("**rtfc:** 📨 1 · alice", forC["injectSteps"]![0]!["systemMessage"]!["metadata"]!["user_markdown"]!.GetValue<string>());
+
+        // A new event on a coalesced source item changes its token even with the same count: MUST nudge.
+        StatusFile.Write(temp.Home.StatusPath, new StatusSnapshot(
+            new StatusGlobal(1, ["alice"], Attention: ["m:01C"]),
+            new Dictionary<string, ProjectStatus>(StringComparer.Ordinal)
+            {
+                [key] = new("payments-api", 0, [], Tickets: 1, Attention: ["s:01T:bbbb"]),
+            },
+            Away: false));
+        var forTicketUpdate = JsonNode.Parse(Hook(temp, pre).Output)!.AsObject();
+        Assert.Contains("🎫 1", forTicketUpdate["injectSteps"]![0]!["systemMessage"]!["systemMessage"]!.GetValue<string>());
+
+        // Once cleared, the seen set is removed and a later item nudges again.
         StatusFile.Write(temp.Home.StatusPath, new StatusSnapshot(new StatusGlobal(0, []), [], Away: false));
         Assert.Equal("{}", Hook(temp, pre).Output.Trim());
-        Assert.Null(SessionNudges.Read(temp.Home, Session));
+        Assert.Empty(SessionNudges.ReadKeys(temp.Home, Session));
 
-        StatusFile.Write(temp.Home.StatusPath, new StatusSnapshot(new StatusGlobal(1, ["claude"]), [], Away: false));
+        StatusFile.Write(temp.Home.StatusPath, new StatusSnapshot(new StatusGlobal(1, ["claude"], Attention: ["m:01D"]), [], Away: false));
         var renudged = JsonNode.Parse(Hook(temp, pre).Output)!.AsObject();
         Assert.Equal("**rtfc:** 📨 1 · claude", renudged["injectSteps"]![0]!["systemMessage"]!["metadata"]!["user_markdown"]!.GetValue<string>());
     }
@@ -516,7 +545,7 @@ public class HookTests
             new StatusGlobal(0, []),
             new Dictionary<string, ProjectStatus>(StringComparer.Ordinal)
             {
-                [ProjectPaths.Key(project)] = new("demo-app", 0, [], Feeds: 3),
+                [ProjectPaths.Key(project)] = new("demo-app", 0, [], Feeds: 3, Attention: ["s:01F:1111"]),
             },
             Away: false));
 
@@ -562,11 +591,40 @@ public class HookTests
         Assert.False(SessionActivity.IsBusy(temp.Home, Session, DateTimeOffset.UtcNow + SessionActivity.Stale + TimeSpan.FromMinutes(1)));
 
         // SessionStart clears stale gate, busy mark, and nudge.
-        SessionNudges.Write(temp.Home, Session, "📨 1 · sasha");
+        SessionNudges.WriteKeys(temp.Home, Session, ["m:01A"]);
         Assert.Equal("{}", Hook(temp, AgyEvent("SessionStart")).Output.Trim());
         Assert.Null(SessionGates.Read(temp.Home, Session));
         Assert.False(SessionActivity.IsBusy(temp.Home, Session, DateTimeOffset.UtcNow));
-        Assert.Null(SessionNudges.Read(temp.Home, Session));
+        Assert.Empty(SessionNudges.ReadKeys(temp.Home, Session));
+    }
+
+    [Fact]
+    public void Antigravity_pre_tool_use_forces_approval_for_rtfc_send_and_inbox_reply_only()
+    {
+        using var temp = new TempHome();
+
+        foreach (var (server, tool, expected) in new[]
+        {
+            ("rtfc_rtfc", "send", "force_ask"),
+            ("rtfc_rtfc", "inbox_reply", "force_ask"),
+            ("rtfc", "send", "force_ask"),
+            ("rtfc", "inbox_reply", "force_ask"),
+            ("rtfc_rtfc", "inbox_list", null),
+            ("rtfc_rtfc", "contacts", null),
+            ("other_server", "send", null),
+        })
+        {
+            var ev = AgyEvent("PreToolUse");
+            ev["toolCall"] = new JsonObject
+            {
+                ["id"] = "tc_mcp",
+                ["name"] = "call_mcp_tool",
+                ["args"] = new JsonObject { ["ServerName"] = server, ["ToolName"] = tool },
+            };
+
+            var parsed = JsonNode.Parse(Hook(temp, ev).Output)!.AsObject();
+            Assert.Equal(expected, parsed["decision"]?.GetValue<string>());
+        }
     }
 
     [Fact]
@@ -581,15 +639,41 @@ public class HookTests
     }
 
     [Fact]
-    public void Mcp_server_falls_back_to_antigravity_conversation_id_when_claude_session_id_is_absent()
+    public void Mcp_server_parses_file_uris_from_client_roots()
     {
-        Assert.Equal("claude-1", McpServer.ResolveSessionId(k => k switch
+        using var temp = new TempHome();
+        var uri = new Uri(temp.Home.Root).AbsoluteUri;
+        Assert.True(McpServer.TryParseRootPath(uri, out var parsed));
+        Assert.Equal(ProjectPaths.Key(temp.Home.Root), ProjectPaths.Key(parsed));
+        Assert.False(McpServer.TryParseRootPath("https://example.com/repo", out _));
+        Assert.False(McpServer.TryParseRootPath(null, out _));
+    }
+
+    [Fact]
+    public async Task Mcp_server_requests_roots_from_clients_that_advertise_roots_capability()
+    {
+        using var temp = new TempHome();
+        var output = new StringWriter();
+        var workspace = Path.Combine(temp.Home.Root, "agy-workspace");
+        Directory.CreateDirectory(workspace);
+        var rootUri = new Uri(workspace).AbsoluteUri;
+        var rootsResponse = new JsonObject
         {
-            "CLAUDE_CODE_SESSION_ID" => "claude-1",
-            "ANTIGRAVITY_CONVERSATION_ID" => "agy-1",
-            _ => null,
-        }));
-        Assert.Equal("agy-1", McpServer.ResolveSessionId(k => k == "ANTIGRAVITY_CONVERSATION_ID" ? "agy-1" : null));
-        Assert.Null(McpServer.ResolveSessionId(_ => null));
+            ["jsonrpc"] = "2.0",
+            ["id"] = "rtfc-roots-1",
+            ["result"] = new JsonObject { ["roots"] = new JsonArray(new JsonObject { ["uri"] = rootUri }) },
+        }.ToJsonString();
+        var input = new StringReader(string.Join('\n',
+            """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"roots":{"listChanged":true}},"clientInfo":{"name":"antigravity-client","version":"v1.0.0"}}}""",
+            """{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}""",
+            rootsResponse) + "\n");
+
+        await new McpServer(temp.Home, input, output, new StringWriter(), environment: _ => null).RunAsync(Ct);
+
+        var lines = output.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(2, lines.Length);
+        var rootsReq = JsonNode.Parse(lines[1])!.AsObject();
+        Assert.Equal("roots/list", rootsReq["method"]!.GetValue<string>());
+        Assert.Equal("rtfc-roots-1", rootsReq["id"]!.GetValue<string>());
     }
 }

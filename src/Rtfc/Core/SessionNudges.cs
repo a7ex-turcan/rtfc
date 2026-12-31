@@ -1,36 +1,49 @@
 namespace Rtfc.Core;
 
 /// <summary>
-/// The last inbox summary nudged into one Antigravity conversation by <c>rtfc hook</c> on <c>PreInvocation</c>
-/// (spec §9.5). One small file per conversation under <c>nudges/</c>, like <see cref="SessionActivity"/>, so the
-/// hook needs no daemon call and never repeats the same notice across turns until the waiting items change.
+/// The set of inbox attention tokens already nudged into one Antigravity conversation by <c>rtfc hook</c> on
+/// <c>PreInvocation</c> (spec §9.5). One small file per conversation under <c>nudges/</c>, like <see cref="SessionActivity"/>,
+/// so the hook needs no daemon call, nudges whenever any new item/event/warning arrives, and never re-announces remaining
+/// items when another item is dismissed.
 /// </summary>
 public static class SessionNudges
 {
     /// <summary>How old a nudge mark gets before the daemon removes it.</summary>
     public static readonly TimeSpan Forgotten = TimeSpan.FromDays(7);
 
-    public static string? Read(RtfcHome home, string conversationId)
+    public static HashSet<string> ReadKeys(RtfcHome home, string conversationId)
     {
         if (PathFor(home, conversationId) is not { } path)
         {
-            return null;
+            return new HashSet<string>(StringComparer.Ordinal);
         }
 
         try
         {
-            return File.Exists(path) ? File.ReadAllText(path) : null;
+            if (!File.Exists(path))
+            {
+                return new HashSet<string>(StringComparer.Ordinal);
+            }
+
+            return [.. File.ReadAllLines(path).Where(l => l.Length > 0)];
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return null;
+            return new HashSet<string>(StringComparer.Ordinal);
         }
     }
 
-    public static void Write(RtfcHome home, string conversationId, string summary)
+    public static void WriteKeys(RtfcHome home, string conversationId, IEnumerable<string> keys)
     {
         if (PathFor(home, conversationId) is not { } path)
         {
+            return;
+        }
+
+        var list = keys.Where(k => k.Length > 0).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+        if (list.Length == 0)
+        {
+            Clear(home, conversationId);
             return;
         }
 
@@ -38,7 +51,7 @@ public static class SessionNudges
         {
             Directory.CreateDirectory(home.NudgesDirectory);
             var temp = path + ".tmp";
-            File.WriteAllText(temp, summary);
+            File.WriteAllLines(temp, list);
             File.Move(temp, path, overwrite: true);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

@@ -15,4 +15,4 @@ description: >-
    - Add an account in a real terminal with `rtfc account add <name> --type jira|confluence|bitbucket|github|feed` (with `--stream` for streaming chat feeds such as Teams or Slack).
    - Add a `"sources"` entry in `<project>/.agents/rtfc.local.json` (or `.claude/rtfc.local.json`).
    - Run `rtfc sources approve` in a terminal in the project.
-5. Do not run management CLI commands or edit subscription files unless the user explicitly asks.
+5. Never run `rtfc` management commands yourself; always give the user the exact command to run in their terminal. Do not edit `.agents/rtfc.local.json` or `.claude/rtfc.local.json` unless the user explicitly asks.

@@ -12,7 +12,8 @@ namespace Rtfc.Mcp;
 /// moving, and reflection-based tool discovery would not survive Native AOT.
 /// </summary>
 /// <remarks>stdout is the protocol. Diagnostics go to <c>log</c> (stderr), never to <c>output</c>.</remarks>
-public sealed class McpServer(RtfcHome home, TextReader input, TextWriter output, TextWriter log, string? directory = null, string? session = null)
+public sealed class McpServer(
+    RtfcHome home, TextReader input, TextWriter output, TextWriter log, string? directory = null, string? session = null, Func<string, string?>? environment = null)
 {
     private const string DefaultProtocolVersion = "2025-06-18";
     private static readonly string[] KnownProtocolVersions = ["2024-11-05", "2025-03-26", "2025-06-18"];
@@ -25,23 +26,31 @@ public sealed class McpServer(RtfcHome home, TextReader input, TextWriter output
     private readonly SemaphoreSlim _leaseLock = new(1, 1);
 
     /// <summary>
-    /// The session's directory (spec §10.2). Claude Code sets <c>CLAUDE_PROJECT_DIR</c> to where the session started and starts
-    /// this server there too (checked against Claude Code 2.1.283); the daemon resolves it to the enclosing git root.
+    /// Explicit project directory when provided by the caller or <c>CLAUDE_PROJECT_DIR</c>. When null (e.g. Antigravity, which
+    /// starts MCP servers in the language server's working directory instead of the workspace), <see cref="McpServer"/> queries
+    /// MCP <c>roots/list</c> if the client advertises <c>capabilities.roots</c> and falls back to the current directory otherwise.
     /// </summary>
-    private readonly string _directory = directory
-        ?? (Environment.GetEnvironmentVariable("CLAUDE_PROJECT_DIR") is { Length: > 0 } projectDir ? projectDir : Environment.CurrentDirectory);
+    private readonly string? _explicitDirectory = directory
+        ?? ((environment ?? Environment.GetEnvironmentVariable)("CLAUDE_PROJECT_DIR") is { Length: > 0 } projectDir ? projectDir : null);
+
+    private volatile string _directory = directory
+        ?? ((environment ?? Environment.GetEnvironmentVariable)("CLAUDE_PROJECT_DIR") is { Length: > 0 } projectDir ? projectDir : Environment.CurrentDirectory);
+
+    private bool _directoryKnown = directory is not null
+        || (environment ?? Environment.GetEnvironmentVariable)("CLAUDE_PROJECT_DIR") is { Length: > 0 };
+
+    private bool _clientSupportsRoots;
+    private string? _pendingRootsRequestId;
+    private int _nextServerRequestId;
 
     /// <summary>
-    /// This session's id: <c>CLAUDE_CODE_SESSION_ID</c> in Claude Code or <c>ANTIGRAVITY_CONVERSATION_ID</c> in Antigravity.
-    /// <c>rtfc auto … session</c> run in a Claude Code session records it, and the lease names it, so the daemon knows where
-    /// to push (spec §7.3). Null outside a session: then nothing is ever pushed here.
+    /// This session's id, <c>CLAUDE_CODE_SESSION_ID</c>, which Claude Code sets for its MCP servers and its shell commands alike
+    /// (checked against 2.1.284). <c>rtfc auto … session</c> run in the session records it, and the lease names it, so the daemon
+    /// knows where to push (spec §7.3). Null outside a push-capable Claude Code session so hosts without a channel and accept
+    /// gate (such as Antigravity) never enter <c>_openSessions</c> or steal pushes meant for Claude Code.
     /// </summary>
-    private readonly string? _session = session ?? ResolveSessionId(Environment.GetEnvironmentVariable);
-
-    internal static string? ResolveSessionId(Func<string, string?> getEnv) =>
-        getEnv("CLAUDE_CODE_SESSION_ID") is { Length: > 0 } claudeId ? claudeId
-        : getEnv("ANTIGRAVITY_CONVERSATION_ID") is { Length: > 0 } agyId ? agyId
-        : null;
+    private readonly string? _session = session
+        ?? ((environment ?? Environment.GetEnvironmentVariable)("CLAUDE_CODE_SESSION_ID") is { Length: > 0 } id ? id : null);
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private DaemonLease? _lease;
 
@@ -130,12 +139,26 @@ public sealed class McpServer(RtfcHome home, TextReader input, TextWriter output
         var parameters = request["params"] as JsonObject;
         if (method is null)
         {
+            if (id is not null && _pendingRootsRequestId is not null
+                && id is JsonValue idValue && idValue.TryGetValue<string>(out var responseId)
+                && responseId == _pendingRootsRequestId)
+            {
+                _pendingRootsRequestId = null;
+                await HandleRootsResponseAsync(request, cancellationToken).ConfigureAwait(false);
+                return null;
+            }
+
             return id is null ? null : Error(id, -32600, "Invalid request: no method.");
         }
 
         if (id is null)
         {
-            // Notifications: nothing to answer.
+            if (method is "notifications/initialized" or "notifications/roots/list_changed"
+                && _clientSupportsRoots && _explicitDirectory is null)
+            {
+                await RequestRootsAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             return null;
         }
 
@@ -143,7 +166,7 @@ public sealed class McpServer(RtfcHome home, TextReader input, TextWriter output
         {
             return method switch
             {
-                "initialize" => Result(id, Initialize(parameters)),
+                "initialize" => Result(id, await InitializeAsync(parameters, cancellationToken).ConfigureAwait(false)),
                 "ping" => Result(id, new JsonObject()),
                 "tools/list" => Result(id, new JsonObject { ["tools"] = Tools.List() }),
                 "tools/call" => Result(id, await CallToolAsync(parameters, cancellationToken).ConfigureAwait(false)),
@@ -158,8 +181,21 @@ public sealed class McpServer(RtfcHome home, TextReader input, TextWriter output
         }
     }
 
-    private static JsonObject Initialize(JsonObject? parameters)
+    private async Task<JsonObject> InitializeAsync(JsonObject? parameters, CancellationToken cancellationToken)
     {
+        if (_explicitDirectory is null)
+        {
+            if (parameters?["capabilities"]?["roots"] is not null)
+            {
+                _clientSupportsRoots = true;
+            }
+            else if (!_directoryKnown)
+            {
+                _directoryKnown = true;
+                await RegisterCurrentProjectAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
         var requested = parameters?["protocolVersion"]?.GetValue<string>();
         return new JsonObject
         {
@@ -174,6 +210,52 @@ public sealed class McpServer(RtfcHome home, TextReader input, TextWriter output
             ["serverInfo"] = new JsonObject { ["name"] = "rtfc", ["version"] = EntryPoint.Version },
             ["instructions"] = Tools.Instructions,
         };
+    }
+
+    private async Task RequestRootsAsync(CancellationToken cancellationToken)
+    {
+        var reqId = $"rtfc-roots-{Interlocked.Increment(ref _nextServerRequestId)}";
+        _pendingRootsRequestId = reqId;
+        await WriteAsync(new JsonObject
+        {
+            ["jsonrpc"] = "2.0",
+            ["id"] = reqId,
+            ["method"] = "roots/list",
+            ["params"] = new JsonObject(),
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task HandleRootsResponseAsync(JsonObject response, CancellationToken cancellationToken)
+    {
+        if (response["result"]?["roots"] is JsonArray roots)
+        {
+            foreach (var entry in roots.OfType<JsonObject>())
+            {
+                if (TryParseRootPath(entry["uri"]?.GetValue<string>(), out var path))
+                {
+                    _directory = path;
+                    break;
+                }
+            }
+        }
+
+        _directoryKnown = true;
+        await RegisterCurrentProjectAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static bool TryParseRootPath(string? uri, out string path)
+    {
+        if (!string.IsNullOrWhiteSpace(uri)
+            && Uri.TryCreate(uri, UriKind.Absolute, out var parsed)
+            && parsed.IsFile
+            && parsed.LocalPath is { Length: > 0 } local)
+        {
+            path = local;
+            return true;
+        }
+
+        path = "";
+        return false;
     }
 
     private async Task<JsonObject> CallToolAsync(JsonObject? parameters, CancellationToken cancellationToken)
@@ -253,14 +335,9 @@ public sealed class McpServer(RtfcHome home, TextReader input, TextWriter output
                 return false;
             }
 
-            try
+            if (_directoryKnown)
             {
-                // So a contact can address this project before anyone here has called a tool (spec §7.6).
-                await _client.RegisterProjectAsync(_directory, _session, cancellationToken).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is DaemonException or HttpRequestException or IOException or JsonException)
-            {
-                log.WriteLine($"rtfc mcp: could not register the project at {_directory}: {ex.Message}");
+                await RegisterCurrentProjectAsync(cancellationToken).ConfigureAwait(false);
             }
 
             return true;
@@ -268,6 +345,24 @@ public sealed class McpServer(RtfcHome home, TextReader input, TextWriter output
         finally
         {
             _leaseLock.Release();
+        }
+    }
+
+    private async Task RegisterCurrentProjectAsync(CancellationToken cancellationToken)
+    {
+        if (_lease is not { Ended.IsCompleted: false })
+        {
+            return;
+        }
+
+        try
+        {
+            // So a contact can address this project before anyone here has called a tool (spec §7.6).
+            await _client.RegisterProjectAsync(_directory, _session, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is DaemonException or HttpRequestException or IOException or JsonException)
+        {
+            log.WriteLine($"rtfc mcp: could not register the project at {_directory}: {ex.Message}");
         }
     }
 

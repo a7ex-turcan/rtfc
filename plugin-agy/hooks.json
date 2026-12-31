@@ -16,6 +16,17 @@
         "command": "rtfc hook"
       }
     ],
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "rtfc hook"
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "type": "command",

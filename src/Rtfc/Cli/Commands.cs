@@ -877,7 +877,8 @@ public static class Commands
 
                 SessionActivity.MarkBusy(ctx.Home, conversationId);
                 var status = StatusFile.Read(ctx.Home.StatusPath);
-                var summary = status is null ? "" : string.Join("  ", StatusSegments(status, AntigravityDirectory(root), includeGlobalState: false));
+                var directory = AntigravityDirectory(root);
+                var summary = status is null ? "" : string.Join("  ", StatusSegments(status, directory, includeGlobalState: false));
                 if (summary.Length == 0)
                 {
                     SessionNudges.Clear(ctx.Home, conversationId);
@@ -885,13 +886,22 @@ public static class Commands
                     return;
                 }
 
-                if (string.Equals(SessionNudges.Read(ctx.Home, conversationId), summary, StringComparison.Ordinal))
+                var tokens = AttentionTokens(status!, directory);
+                if (tokens.Count == 0)
                 {
+                    tokens.Add("legacy:" + summary);
+                }
+
+                var seen = SessionNudges.ReadKeys(ctx.Home, conversationId);
+                if (!tokens.Any(k => !seen.Contains(k)))
+                {
+                    // Prune dismissed items so the seen set never outlives what is still parked.
+                    SessionNudges.WriteKeys(ctx.Home, conversationId, tokens.Where(seen.Contains));
                     ctx.Out.WriteLine("{}");
                     return;
                 }
 
-                SessionNudges.Write(ctx.Home, conversationId, summary);
+                SessionNudges.WriteKeys(ctx.Home, conversationId, tokens);
                 var inject = new JsonObject
                 {
                     ["injectSteps"] = new JsonArray(
@@ -921,6 +931,14 @@ public static class Commands
                     else if (SessionGates.Read(ctx.Home, conversationId) is { State: not GateState.Accepted } gate)
                     {
                         ctx.Out.WriteLine(AntigravityDeny(gate));
+                    }
+                    else if (IsOutboundRtfcMcpCall(root, toolName))
+                    {
+                        ctx.Out.WriteLine(new JsonObject
+                        {
+                            ["decision"] = "force_ask",
+                            ["reason"] = "Review the exact message text before rtfc sends it.",
+                        }.ToJsonString());
                     }
                     else
                     {
@@ -987,6 +1005,68 @@ public static class Commands
         && root.TryGetProperty("toolCall", out var call) && call.ValueKind == JsonValueKind.Object
             ? StringProperty(call, "name")
             : null;
+
+    /// <summary>
+    /// True when Antigravity is about to invoke rtfc's outbound MCP tools (<c>send</c> or <c>inbox_reply</c>), which must
+    /// always prompt the user with the exact text leaving the machine (spec §9.2, §9.5).
+    /// </summary>
+    private static bool IsOutboundRtfcMcpCall(JsonElement root, string? toolName)
+    {
+        if (toolName != "call_mcp_tool"
+            || !root.TryGetProperty("toolCall", out var call) || call.ValueKind != JsonValueKind.Object
+            || !call.TryGetProperty("args", out var args) || args.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        var server = StringProperty(args, "ServerName") ?? StringProperty(args, "serverName");
+        var tool = StringProperty(args, "ToolName") ?? StringProperty(args, "toolName");
+        if (string.IsNullOrEmpty(server) || tool is not ("send" or "inbox_reply"))
+        {
+            return false;
+        }
+
+        return string.Equals(server, "rtfc", StringComparison.OrdinalIgnoreCase)
+            || server.EndsWith("_rtfc", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// The opaque attention tokens visible to <paramref name="directory"/>: global messages, all items and warnings in the
+    /// current project, and parked person messages in other projects (matching what <see cref="StatusSegments"/> shows).
+    /// </summary>
+    private static List<string> AttentionTokens(StatusSnapshot status, string? directory)
+    {
+        var projects = status.Projects ?? [];
+        var here = directory is null ? null : projects.Keys.Where(root => ProjectPaths.Contains(root, directory)).MaxBy(root => root.Length);
+        var tokens = new List<string>();
+        if (status.Global.Attention is { Length: > 0 } global)
+        {
+            tokens.AddRange(global);
+        }
+
+        if (here is not null && projects[here].Attention is { Length: > 0 } local)
+        {
+            tokens.AddRange(local);
+        }
+
+        foreach (var (key, project) in projects)
+        {
+            if (key == here || project.Attention is not { Length: > 0 } other)
+            {
+                continue;
+            }
+
+            foreach (var token in other)
+            {
+                if (token.StartsWith("m:", StringComparison.Ordinal))
+                {
+                    tokens.Add(token);
+                }
+            }
+        }
+
+        return tokens;
+    }
 
     private static int? IntProperty(JsonElement root, string name) =>
         root.ValueKind == JsonValueKind.Object && root.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var number)

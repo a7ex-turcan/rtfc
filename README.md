@@ -563,13 +563,17 @@ agy plugin install ~/.local/share/rtfc/plugin-agy    # or ./plugin-agy from a re
 
 The plugin wires:
 
-- The `rtfc mcp` server (`mcp_config.json`) exposing the seven messaging tools.
+- The `rtfc mcp` server (`mcp_config.json`) exposing the seven messaging tools, discovering
+  the active workspace through standard MCP `roots/list`.
 - Lifecycle hooks (`hooks.json`): `SessionStart` starts the daemon (`rtfc daemon ensure`),
-  `PreInvocation` nudges you once per turn change when new messages or source items are
-  waiting in `status.json`, and `Stop` marks the session idle.
+  `PreInvocation` nudges you whenever genuinely new messages, source updates, or warnings
+  arrive in `status.json` (without re-announcing remaining items when another is dismissed),
+  `PreToolUse` on `call_mcp_tool` forces approval (`force_ask`) on `send` and `inbox_reply`
+  so you always see the exact outgoing text (avoid `--dangerously-skip-permissions` / Turbo
+  mode if you rely on outbound review), and `Stop` marks the session idle.
 - Read-only skills (`rtfc-inbox`, `rtfc-contacts`, `rtfc-sources`) and security rules
   (`rules/AGENTS.md`). All management commands (`init`, `invite`, `accept`, `account add`,
-  `sources approve`, etc.) stay CLI-only in your terminal.
+  `sources approve`, etc.) stay unconditionally CLI-only in your terminal.
 
 #### Show parked messages in Antigravity CLI's status line
 

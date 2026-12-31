@@ -194,6 +194,65 @@ public class DaemonTests
     }
 
     [Fact]
+    public async Task An_mcp_client_with_roots_registers_its_workspace_from_roots_list_and_updates_on_change()
+    {
+        using var temp = new TempHome();
+        IdentityStore.Create(temp.Home, "alex", "desktop", DateTimeOffset.UtcNow).Dispose();
+        ConfigFile.Save(temp.Home, new RtfcConfig(Port: 0, HintHosts: ["127.0.0.1"]));
+        var daemon = Task.Run(() => DaemonHost.RunAsync(temp.Home, new DaemonOptions(IdleExit: false, LogToConsole: false), Ct), Ct);
+        using var client = new DaemonClient(temp.Home);
+        await WaitForStatusAsync(client, daemon);
+
+        var firstWorkspace = Path.Combine(temp.Home.Root, "payments-api");
+        var secondWorkspace = Path.Combine(temp.Home.Root, "billing-ui");
+        Directory.CreateDirectory(firstWorkspace);
+        Directory.CreateDirectory(secondWorkspace);
+        File.WriteAllText(Path.Combine(firstWorkspace, ".agents-marker"), "");
+        Directory.CreateDirectory(Path.Combine(firstWorkspace, ".agents"));
+        File.WriteAllText(Path.Combine(firstWorkspace, ".agents", "rtfc.local.json"), """{"sources":[{"account":"teams"}]}""");
+
+        // No explicit directory and no session id (as Antigravity starts rtfc mcp).
+        var input = new System.IO.Pipelines.Pipe();
+        var output = new LockedWriter();
+        var mcp = Task.Run(() => new McpServer(temp.Home, new StreamReader(input.Reader.AsStream()), output, new StringWriter(), environment: _ => null).RunAsync(Ct), Ct);
+        await WaitUntilAsync(async () => (await client.TryStatusAsync(Ct))?.Leases == 1);
+
+        var writer = new StreamWriter(input.Writer.AsStream()) { AutoFlush = true };
+        await writer.WriteLineAsync("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"roots":{"listChanged":true}},"clientInfo":{"name":"antigravity-client","version":"v1.0.0"}}}""");
+        await writer.WriteLineAsync("""{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}""");
+        await WaitUntilAsync(() => Task.FromResult(output.Text.Contains("\"roots/list\"", StringComparison.Ordinal)));
+
+        static string RootsResult(string id, string path) => new JsonObject
+        {
+            ["jsonrpc"] = "2.0",
+            ["id"] = id,
+            ["result"] = new JsonObject { ["roots"] = new JsonArray(new JsonObject { ["uri"] = new Uri(path).AbsoluteUri }) },
+        }.ToJsonString();
+
+        // Answer roots/list with firstWorkspace; calling `sources` must now see firstWorkspace's .agents/rtfc.local.json.
+        await writer.WriteLineAsync(RootsResult("rtfc-roots-1", firstWorkspace));
+        await writer.WriteLineAsync("""{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sources","arguments":{}}}""");
+        await WaitUntilAsync(() => Task.FromResult(output.Text.Contains("\"id\":2", StringComparison.Ordinal)));
+        var sourcesResp = output.Text.Split('\n').Single(l => l.Contains("\"id\":2", StringComparison.Ordinal));
+        Assert.Contains("payments-api", sourcesResp);
+        Assert.Contains("teams", sourcesResp);
+
+        // Switching roots via notifications/roots/list_changed moves the server to secondWorkspace.
+        await writer.WriteLineAsync("""{"jsonrpc":"2.0","method":"notifications/roots/list_changed","params":{}}""");
+        await WaitUntilAsync(() => Task.FromResult(output.Text.Contains("\"rtfc-roots-2\"", StringComparison.Ordinal)));
+        await writer.WriteLineAsync(RootsResult("rtfc-roots-2", secondWorkspace));
+        await writer.WriteLineAsync("""{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sources","arguments":{}}}""");
+        await WaitUntilAsync(() => Task.FromResult(output.Text.Contains("\"id\":3", StringComparison.Ordinal)));
+        var secondResp = output.Text.Split('\n').Single(l => l.Contains("\"id\":3", StringComparison.Ordinal));
+        Assert.Contains("No source subscriptions", secondResp);
+
+        await input.Writer.CompleteAsync();
+        await mcp.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        await client.ShutdownAsync(Ct);
+        Assert.Equal(0, await daemon.WaitAsync(TimeSpan.FromSeconds(20), Ct));
+    }
+
+    [Fact]
     public void A_push_reaches_the_newest_lease_of_an_open_session_and_nothing_else()
     {
         var sessions = new SessionChannels();

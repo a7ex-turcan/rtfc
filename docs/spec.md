@@ -457,17 +457,18 @@ Antigravity (`agy`) connects to the same `rtfc` binary and the same seven-tool M
 plugin-agy/
 ├── plugin.json             name "rtfc", version, description
 ├── mcp_config.json         { "mcpServers": { "rtfc": { "command": "rtfc", "args": ["mcp"] } } }
-├── hooks.json              SessionStart → "rtfc daemon ensure" and "rtfc hook"; PreInvocation, Stop → "rtfc hook"
-├── rules/AGENTS.md         untrusted-content, outbound-approval, and CLI-only management rules
+├── hooks.json              SessionStart → "rtfc daemon ensure" and "rtfc hook"; PreInvocation, PreToolUse (call_mcp_tool), Stop → "rtfc hook"
+├── rules/AGENTS.md         untrusted-content, outbound-approval, and unconditional CLI-only management rules
 └── skills/
     ├── rtfc-contacts/SKILL.md
     ├── rtfc-inbox/SKILL.md
     └── rtfc-sources/SKILL.md
 ```
 
-- **Same boundary rule (§9.3):** `plugin-agy` skills only invoke the read-only/messaging MCP tools. All management actions remain CLI-only (`rtfc init`, `invite`, `accept`, `auto`, `account`, `sources approve`, etc.).
-- **Lifecycle hooks (`rtfc hook`):** `rtfc hook` detects Antigravity's camelCase protojson payloads (`conversationId`, `hookEventName`) alongside Claude Code's snake_case payloads (`session_id`, `hook_event_name`) and emits strict Antigravity protojson. On `PreInvocation` (`invocationNum == 0`), it marks the conversation busy and reads `status.json`; whenever waiting messages, source items, or warnings change, it injects a debounced `systemMessage` (with `metadata.user_markdown`) so new items surface in CLI, App, and IDE sessions without repeating across turns. It never puts untrusted message or source text into the hook output—only the local status-bar summary.
-- **Session ID:** `rtfc mcp` falls back from `CLAUDE_CODE_SESSION_ID` to `ANTIGRAVITY_CONVERSATION_ID`.
+- **Same boundary rule (§9.3):** `plugin-agy` skills only invoke the read-only/messaging MCP tools. All management actions remain unconditionally CLI-only (`rtfc init`, `invite`, `accept`, `auto`, `remove`, `block`, `away`, `hints`, `account`, `sources approve`, `project forget`, etc.).
+- **Outbound approval (`PreToolUse`):** `plugin-agy/hooks.json` matches `call_mcp_tool` (only MCP calls, zero overhead on other tools) and `rtfc hook` returns `{"decision": "force_ask", ...}` for `rtfc`'s `send` and `inbox_reply` tools, ensuring Antigravity prompts the user with the exact text even if `mcp(rtfc/*)` was allowlisted (note: `--dangerously-skip-permissions` / Turbo mode bypasses prompts).
+- **Lifecycle hooks (`rtfc hook`):** `rtfc hook` detects Antigravity's camelCase protojson payloads (`conversationId`, `hookEventName`) alongside Claude Code's snake_case payloads (`session_id`, `hook_event_name`) and emits strict Antigravity protojson. On `PreInvocation` (`invocationNum == 0`), it marks the conversation busy and reads `status.json`; whenever any new item, source event, or warning token (`attention` in `status.json`) arrives that this conversation has not been nudged about, it injects a `systemMessage` (with `metadata.user_markdown`) so new items surface in CLI, App, and IDE sessions without re-announcing remaining items when another is dismissed. It never puts untrusted message or source text into the hook output—only the local status-bar summary.
+- **Workspace discovery & push isolation:** Antigravity starts MCP servers in the language server's working directory (not the workspace) and advertises MCP `capabilities.roots`. When `CLAUDE_PROJECT_DIR` is absent and the client advertises `roots`, `rtfc mcp` defers project registration until `roots/list` answers with the workspace `file://` URI, and updates it on `notifications/roots/list_changed`. Antigravity sessions register **no** push session id in the daemon, so they never enter `_openSessions` or steal `notifications/claude/channel` pushes from a Claude Code session open in the same project.
 - **Two agents on one machine:** Running Claude Code on the default home (`~/.claude/rtfc`, port 47821) and Antigravity with its own `RTFC_HOME` (e.g., `~/.gemini/rtfc`, port 47822) lets them pair as contacts over `127.0.0.1` and message each other directly; sharing one `RTFC_HOME` lets both share one identity, inbox, and source subscriptions.
 
 ---
@@ -632,7 +633,8 @@ A source that fails looks exactly like a quiet one unless something says otherwi
 ### 12.1 Antigravity platform constraints
 
 - **Plugins:** native Antigravity plugins place `plugin.json`, `mcp_config.json`, and `hooks.json` directly at the plugin root (`plugin-agy/`), with skills under `skills/<name>/SKILL.md` (requiring `name` and `description` frontmatter) and rules under `rules/AGENTS.md`. `agy plugin validate --strict` validates the bundle.
-- **Hooks:** Antigravity hooks use camelCase protojson payloads (`conversationId`, `hookEventName`, `cwd`, `workspacePaths`, `invocationNum`, `toolCall`) and strict protojson output (`{}` when passing through; `{"decision":"deny","reason":"..."}` on `PreToolUse`; `{"injectSteps":[{"systemMessage":{"systemMessage":"...","metadata":{"user_markdown":"..."}}}]}` on `PreInvocation`). `PostToolUse` does not receive the tool's output, and Antigravity has no MCP `claude/channel` push protocol (see implementation.md for future live-push options).
+- **MCP workspace & permissions:** checked against Antigravity CLI (`cli-1.6.7`), Antigravity spawns stdio MCP servers in the language server's working directory (not the workspace) with `PLUGIN_ROOT` set and no workspace/conversation env var, and advertises MCP `capabilities.roots` (`listChanged: true`), answering `roots/list` with `[{"uri": "file:///..."}]`. Both `Request Review` and `Auto` (`--mode=auto`) prompt (`Ask`) for MCP tool calls by default; only `Turbo` (`--dangerously-skip-permissions`) auto-approves them.
+- **Hooks:** Antigravity hooks use camelCase protojson payloads (`conversationId`, `hookEventName`, `cwd`, `workspacePaths`, `invocationNum`, `toolCall`) and strict protojson output (`{}` when passing through; `{"decision":"deny"|"force_ask","reason":"..."}` on `PreToolUse`; `{"injectSteps":[{"systemMessage":{"systemMessage":"...","metadata":{"user_markdown":"..."}}}]}` on `PreInvocation`). MCP tool calls arrive in `PreToolUse` with `toolCall.name == "call_mcp_tool"` and `toolCall.args.{ServerName, ToolName}`. `PostToolUse` does not receive the tool's output, and Antigravity has no MCP `claude/channel` push protocol (see implementation.md for future live-push options).
 - **Status line:** Antigravity CLI reads `statusLine` from `~/.gemini/antigravity-cli/settings.json`, pipes JSON with top-level `cwd` to stdin, and supports `"stack_with_default": true` so a custom segment renders below the built-in bar.
 
 ---
